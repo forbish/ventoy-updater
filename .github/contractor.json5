@@ -1,0 +1,47 @@
+{
+  "$schema": "https://raw.githubusercontent.com/forbish/contractor/3eede9fde8722291ce2ea105e09d1aac2f7d1f9d/schemas/contractor.schema.json",
+  "vendors": [
+    {
+      "id": "shell-ci",
+      "fetch": {
+        "repo": "forbish/repo-template",
+        "type": "github-ref-files"
+      },
+      "files": [
+        {
+          "source": "workflows/shell.yml",
+          "target": ".github/workflows/ci-shell.yml",
+          "digest": "sha256:6e32de9ac4c151f7b5eeec1ab385d4008beb9e1ee9141b99c45f647558a6d68a",
+          "digestSource": "https://raw.githubusercontent.com/forbish/repo-template/a99368e1fb95729faee0696035610fccffccd320/workflows/shell.yml"
+        }
+      ],
+      "currentValue": "library",
+      "currentDigest": "a99368e1fb95729faee0696035610fccffccd320",
+      "datasource": "git-refs",
+      "versioning": "git",
+      "depName": "forbish/repo-template-shell-ci",
+      "packageName": "https://github.com/forbish/repo-template",
+      "trackUpdates": false
+    },
+    {
+      "id": "sh-helpers",
+      "depName": "forbish/sh-helpers",
+      "datasource": "github-releases",
+      "versioning": "semver",
+      "currentValue": "v1.0.1",
+      "trackUpdates": true,
+      "fetch": {
+        "type": "github-release-asset",
+        "repo": "forbish/sh-helpers",
+        "asset": "sh-helpers"
+      },
+      "files": [
+        {
+          "target": "sh-helpers",
+          "digest": "sha256:359bdd354b320c3a5e7fc2f020ece9e024c25119092846352bf8f17aaee6b8f6",
+          "digestSource": "https://github.com/forbish/sh-helpers/releases/download/v1.0.1/sh-helpers"
+        }
+      ]
+    }
+  ]
+}

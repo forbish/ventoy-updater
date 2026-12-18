@@ -1,0 +1,46 @@
+# Copy to ventoy-manifest.yaml on a trusted host. This file enables two sources.
+# Run ./ventoy-updater --validate or .\ventoy-updater.ps1 Validate before use.
+# On empty media this mixed set uses iso-files/ and qcow2-files/.
+version: 2
+
+sources:
+  proxmox-ve: {}
+  debian-13-cloud: {}
+  # alpine-3-25-cloud: {}
+  # talos-amd64: {}             # Linux converts the raw disk to QCOW2.
+  # windows-11-amd64: {}        # Linux builds the ISO from the AMD64 ESD.
+  # Alternatively, set windows-11-amd64: {download: iso} and provide an ISO.
+  # Replace both Server Eval placeholders after reviewing the release.
+  # windows-server-2025-eval:
+  #   selector: exact-publisher-filename.iso
+  #   approved-sha256: 'reviewed-publisher-sha256'
+
+  # Custom sources go in the same mapping. Replace sample URLs and hashes.
+  # A relative local path is resolved beside the manifest.
+  # recovery-iso:
+  #   provider: local
+  #   path: /srv/ventoy-assets/recovery.iso
+  #   file: Recovery.iso
+  #   approved-sha256: 'sha256-of-the-local-file'
+  # utility-iso:
+  #   provider: pinned
+  #   url: https://example.org/releases/utility.iso
+  #   file: Utility.iso
+  #   approved-sha256: 'publisher-sha256'
+  # utility-release:
+  #   provider: sums
+  #   base: https://example.org/releases
+  #   selector: '^utility-[0-9.]+\.iso$'
+  #   file: Utility.iso
+  # appliance:
+  #   provider: sidecar
+  #   base: https://example.org/appliance
+  #   sha: 512
+  #   selector: '^appliance-[0-9.]+[.]qcow2$'
+  #   file: Appliance.qcow2
+  # rescue:
+  #   provider: github
+  #   base: https://github.com/OWNER/REPO/releases/download
+  #   index: https://api.github.com/repos/OWNER/REPO/releases/latest
+  #   selector: rescue-amd64.iso
+  #   file: Rescue.iso

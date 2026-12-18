@@ -1,0 +1,1964 @@
+#!/bin/sh
+# Ventoy media maintenance for Linux. Run from a trusted host directory.
+# When launched explicitly under native zsh, use sh globbing and splitting.
+if [ -n "${ZSH_VERSION:-}" ] && command -v emulate >/dev/null 2>&1; then
+    emulate sh
+fi
+set -eu
+
+# Never wrap multi-GiB sizes or let a shell interpret the helper's literal
+# rule separator as pattern alternation (some Korn shells loop on it).
+probe='a|b'
+if [ "$((1024 * 1024 * 1024 * 24))" != 25769803776 ] ||
+   [ "${probe%%|*}" != a ] || [ "${probe#*|}" != b ]; then
+    printf '%s\n' 'Use a 64-bit POSIX shell such as dash or bash --posix.' >&2
+    exit 1
+fi
+unset probe
+uid=$(id -u)
+tab=$(printf '\t')
+newline='
+'
+
+# Accept a path only when root controls it and every ancestor without shared write access.
+root_owned() (
+    ancestor=$1
+    while :; do
+        metadata=$(stat -Lc '%u %a' -- "$ancestor") || return 1
+        owner=${metadata% *}
+        permissions=${metadata#* }
+        [ "$owner" = 0 ] && [ "$((0$permissions & 022))" -eq 0 ] || return 1
+        [ "$ancestor" = / ] && return 0
+        ancestor=$(dirname -- "$ancestor")
+    done
+)
+
+script_path=$(realpath -e -- "$0")
+script_dir=$(dirname -- "$script_path")
+helpers=$script_dir/sh-helpers
+parser=$script_dir/ventoy-manifest.py
+if { [ ! -f "$helpers" ] || [ -L "$helpers" ] || [ ! -r "$helpers" ]; }; then
+    printf 'Expected a readable sh-helpers file beside %s\n' "$script_path" >&2
+    exit 1
+fi
+
+# A trusted root installation must reject a writable helper before sourcing it.
+if [ "$uid" -eq 0 ] && root_owned "$script_path" && ! root_owned "$helpers"; then
+    printf 'Unsafe ownership or permissions on %s\n' "$helpers" >&2
+    exit 1
+fi
+# shellcheck source=sh-helpers
+. "$helpers"
+tool_name=forbish/ventoy-updater
+tool_version=0.1.0-dev
+verbose='' debug=''
+var_from_heredoc help_doc <<'HELP'
+███████████████████████████████████████████████████████████████
+█▌██╗   ██╗███████╗███╗   ██╗████████╗ ██████╗ ██╗   ██╗     ▐█
+█▌██║   ██║██╔════╝████╗  ██║╚══██╔══╝██╔═══██╗╚██╗ ██╔╝     ▐█
+█▌██║   ██║█████╗  ██╔██╗ ██║   ██║   ██║   ██║ ╚████╔╝█████╗▐█
+█▌╚██╗ ██╔╝██╔══╝  ██║╚██╗██║   ██║   ██║   ██║  ╚██╔╝ ╚════╝▐█
+█▌ ╚████╔╝ ███████╗██║ ╚████║   ██║   ╚██████╔╝   ██║        ▐█
+█▌██╗═══██╗██████╗╝██████╗══█████╗╝████████╗███████╗██████╗  ▐█
+█▌██║   ██║██╔══██╗██╔══██╗██╔══██╗╚══██╔══╝██╔════╝██╔══██╗ ▐█
+█▌██║   ██║██████╔╝██║  ██║███████║   ██║   █████╗  ██████╔╝ ▐█
+█▌██║   ██║██╔═══╝ ██║  ██║██╔══██║   ██║   ██╔══╝  ██╔══██╗ ▐█
+█▌╚██████╔╝██║     ██████╔╝██║  ██║   ██║   ███████╗██║  ██║ ▐█
+█▌ ╚═════╝ ╚═╝     ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚═╝  ╚═╝ ▐█
+███████████████████████████████████████████████████████████████
+
+Maintain a Ventoy USB from a host-owned YAML manifest.
+Keep sh-helpers, ventoy-manifest.py and ventoy-manifest.yaml beside this command.
+Use a Linux host with 64-bit shell arithmetic, GNU tools, util-linux and PyYAML.
+
+Usage:
+  ventoy-updater --validate
+  ventoy-updater --doctor [MOUNTPOINT PARTUUID]
+  ventoy-updater [ACTION] [OPTIONS] MOUNTPOINT PARTUUID
+  ventoy-updater --init [--locked] [--erase] MOUNTPOINT /dev/disk/by-id/usb-...
+
+Actions (choose one):
+  --validate          Validate ventoy-manifest.yaml without a USB.
+  --doctor            Check dependencies, space and optional mounted media.
+  --check, -c         Compare images without writing (default).
+  --apply, -a         Verify and refresh managed images.
+  --write-lock        Record the verified reference image set on the host.
+  --install-cron      Install the weekly refresh job on the host.
+  --check-ventoy      Check the installed bootloader against upstream.
+  --update-ventoy     Update the bootloader with recovery copies.
+  --init              Preview setup of a whole USB disk.
+
+Options:
+  --locked, -l        Use the host lock with --check, --apply or --init.
+  --with-bootloader   Include bootloader updates with --apply or --install-cron.
+  --erase             ERASE the selected USB during --init. No short alias.
+  --verbose, -V       Show progress on stderr.
+  --debug, -D         Show parser diagnostics and verbose progress.
+  --version, -v       Print the updater version.
+  --help, -h          Show this help.
+
+Existing commands with both operands before the flags are also supported.
+Use the data partition's GPT PARTUUID for writes. Only read-only --check
+accepts a short exFAT UUID. See the README for the strict Secure Boot policy.
+HELP
+
+partition_pattern='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
+partition='' uuid='' mode='' bootloader='' locked='' erase=''
+secure_boot_policy='{"control":[{"VTOY_SECURE_BOOT_POLICY":"1"}]}'
+
+# Register only explicit CLI booleans. Never enable destructive operations from the environment.
+want_validate='' want_doctor='' want_check='' want_apply='' want_write_lock=''
+want_install_cron='' want_check_ventoy='' want_update_ventoy='' want_init='' with_bootloader=''
+arg_bool -v want_validate -f --validate
+arg_bool -v want_doctor -f --doctor
+arg_bool -v want_check -f --check -f -c
+arg_bool -v want_apply -f --apply -f -a
+arg_bool -v want_write_lock -f --write-lock
+arg_bool -v want_install_cron -f --install-cron
+arg_bool -v want_check_ventoy -f --check-ventoy
+arg_bool -v want_update_ventoy -f --update-ventoy
+arg_bool -v want_init -f --init
+arg_bool -v locked -f --locked -f -l
+arg_bool -v erase -f --erase
+arg_bool -v with_bootloader -f --with-bootloader
+
+# Count each enabled action once, including aliases. Reject competing modes.
+select_action() {
+    is_true "$1" || return 0
+    is_empty "$mode" || fatal_arg "Choose one action, got $mode and $2."
+    mode=$2
+    switches=$((switches + 1))
+}
+
+# Check action-specific permissions before touching the mountpoint or device.
+validate_options() {
+    switches=0
+    select_action "$want_validate" --validate
+    select_action "$want_doctor" --doctor
+    select_action "$want_check" --check
+    select_action "$want_apply" --apply
+    select_action "$want_write_lock" --write-lock
+    select_action "$want_install_cron" --install-cron
+    select_action "$want_check_ventoy" --check-ventoy
+    select_action "$want_update_ventoy" --update-ventoy
+    select_action "$want_init" --init
+    if is_empty "$mode"; then mode=--check; fi
+    if is_true "$locked"; then
+        is_in "$mode" '--check --apply --init' || fatal_arg "--locked is incompatible with $mode."
+        switches=$((switches + 1))
+    fi
+    if is_true "$erase"; then
+        str_eq "$mode" --init || fatal_arg '--erase requires --init.'
+        switches=$((switches + 1))
+    fi
+    if is_true "$with_bootloader"; then
+        is_in "$mode" '--apply --install-cron' || fatal_arg "--with-bootloader is incompatible with $mode."
+        bootloader=--with-bootloader
+        switches=$((switches + 1))
+    fi
+    eq "$switches" "$1" || fatal_arg 'Repeated action or option. See --help.'
+}
+
+# Accept options first or after the two operands used by earlier cron entries.
+parse_cli() {
+    legacy_order=false
+    if ge "$#" 2 && ! startswith - "$1" && ! startswith - "$2"; then
+        legacy_order=true
+        mount_arg=$1 device_arg=$2
+        shift 2
+    fi
+    # Guard an empty argument list under posh with nounset enabled.
+    parse_args ${1+"$@"}
+    # The parser collapses duplicate booleans. Ignore diagnostic switches here.
+    consumed=$PARSE_ARGS_CONSUMED
+    explicit=0
+    while gt "$consumed" 0; do
+        case "$1" in
+            --verbose|-V|--debug|-D|--) ;;
+            *) explicit=$((explicit + 1)) ;;
+        esac
+        shift
+        consumed=$((consumed - 1))
+    done
+    debug "Parsed $PARSE_ARGS_CONSUMED option arguments (operands first: $legacy_order)"
+    validate_options "$explicit"
+    if is_true "$legacy_order"; then
+        set -- "$mount_arg" "$device_arg" ${1+"$@"}
+    fi
+    validate_target ${1+"$@"}
+}
+
+# Reject multiline values before testing the whole string with a POSIX ERE.
+matches_pattern() {
+    case $1 in *"$newline"*) return 1 ;; esac
+    is_pattern "$1" "$2"
+}
+
+# Normalize mountpoint and disk or partition arguments before any privileged action.
+validate_target() {
+    if str_eq "$mode" --validate; then
+        eq "$#" 0 || fatal_arg '--validate takes no operands.'
+        return
+    fi
+    if str_eq "$mode" --doctor && eq "$#" 0; then return; fi
+    eq "$#" 2 || fatal_arg 'Expected MOUNTPOINT and PARTUUID or USB device. See --help.'
+    { ! startswith - "$1" && ! startswith - "$2"; } || fatal_arg 'Place all options together before or after both operands.'
+    is_dir "$1" || fatal_arg "Mountpoint directory does not exist: $1"
+    root=$(realpath -e -- "$1")
+    str_ne "$root" / || fatal_arg 'The mountpoint cannot be /.'
+    if str_eq "$mode" --init; then
+        device=$2
+    elif matches_pattern "$2" "$partition_pattern"; then
+        partition=$(tolower "$2")
+    elif str_eq "$mode" --check && matches_pattern "$2" '^[[:xdigit:]]{4}-[[:xdigit:]]{4}$'; then
+        uuid=$(toupper "$2")
+    else
+        fatal_arg "Expected a GPT PARTUUID for $mode."
+    fi
+}
+
+manifest=$script_dir/ventoy-manifest.yaml
+lockfile=$script_dir/ventoy-manifest.lock.json
+microsoft_delivery_url='^https?://(tlu\.)?dl\.delivery\.mp\.microsoft\.com/filestreamingservice/files/[A-Za-z0-9._/?=%&+-]+$'
+
+# Match exactly the generated policy with no terminator, LF or CRLF. Byte
+# comparison preserves embedded control characters that shell variables lose.
+strict_policy() (
+    policy=$1
+    is_file "$policy" && [ ! -L "$policy" ] || return 1
+    size=$(stat -c %s -- "$policy") || return 1
+    case $((size - ${#secure_boot_policy})) in
+        0) printf '%s' "$secure_boot_policy" ;;
+        1) printf '%s\n' "$secure_boot_policy" ;;
+        2) printf '%s\r\n' "$secure_boot_policy" ;;
+        *) return 1 ;;
+    esac | cmp -s - "$policy"
+)
+
+# Check the live exFAT mount, identity and strict policy. Pin its PARTUUID on first use.
+assert_media() {
+    expected_partition=${1:-$partition}
+    mounted=$(findmnt -n -M "$root" -o FSTYPE,UUID,PARTUUID) || {
+        error "No mounted volume at $root."
+        return 1
+    }
+    read -r mounted_fs mounted_uuid mounted_partition <<EOF
+$mounted
+EOF
+    if { str_ne "$mounted_fs" 'exfat' || { is_non_empty "$uuid" && str_ne "$(toupper "$mounted_uuid")" "$uuid"; }; } ||
+       ! matches_pattern "$mounted_partition" "$partition_pattern" ||
+       { is_non_empty "$expected_partition" && str_ne "$(tolower "$mounted_partition")" "$expected_partition"; } ||
+       ! strict_policy "$root/ventoy/ventoy.json"; then
+        error "Expected the strict Ventoy volume ${expected_partition:-$uuid} at $root."
+        return 1
+    fi
+    if eq "$#" 0; then partition=$(tolower "$mounted_partition"); fi
+}
+
+# Pass curl arguments through the HTTPS-only transport, including on redirects.
+fetch() {
+    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --connect-timeout 20 --retry 2 "$@"
+}
+
+# Replace only our partition-specific job after checking the complete host trust chain.
+install_cron() (
+    directory=/etc/cron.d staging=''
+    if ! { str_eq "$uid" 0 && matches_pattern "$script_path" '^/[A-Za-z0-9_./-]+$' && matches_pattern "$root" '^/[A-Za-z0-9_./-]+$' &&
+       is_file "$manifest" && [ ! -L "$manifest" ] && is_dir "$directory" &&
+       root_owned "$script_path" && root_owned "$helpers" && root_owned "$parser" && root_owned "$manifest" && root_owned "$directory"; }; then
+        error 'Cron needs root, trusted host-owned script, helper and manifest paths, and /etc/cron.d.'
+        exit 1
+    fi
+    is_executable /usr/bin/systemd-cat || fatal_error "Cron logging requires systemd-cat."
+    job=$directory/ventoy-refresh-$partition
+    marker="# Managed by ventoy-updater for $partition"
+    exec 8>>"/run/ventoy-cron-$partition.lock"
+    flock 8
+    if { [ -e "$job" ] || [ -L "$job" ]; }; then
+        { is_file "$job" && [ ! -L "$job" ] && { str_eq "$(head -n 1 -- "$job")" "$marker" ||
+           str_eq "$(head -n 1 -- "$job")" "# Managed by ventoy-updater.sh for $partition" ||
+           str_eq "$(head -n 1 -- "$job")" "# Managed by Refresh-Cluster-Media.sh for $partition"; }; } ||
+            fatal_error "Refusing to replace an unrecognized cron file at $job."
+    fi
+    staging=$(mktemp -- "$directory/.ventoy-refresh.XXXXXXXX") || exit 1
+    trap 'rm -f -- "$staging"' EXIT
+    {
+        printf '%s\n' "$marker" 'PATH=/usr/sbin:/usr/bin:/sbin:/bin'
+        printf '25 3 * * 0 root /usr/bin/mountpoint -q -- %s && /usr/bin/systemd-cat -t ventoy-updater /bin/sh %s %s %s --apply%s\n' \
+            "$root" "$script_path" "$root" "$partition" "${bootloader:+ $bootloader}"
+    } > "$staging"
+    chmod 0644 -- "$staging"
+    if is_file "$job" && str_eq "$(stat -c '%u:%g:%a' -- "$job")" '0:0:644' && cmp -s -- "$staging" "$job"; then
+        printf 'Cron is already current at %s\n' "$job"
+    else
+        chown 0:0 -- "$staging"
+        mv -fT -- "$staging" "$job"
+        printf 'Installed cron at %s (Sunday 03:25, PVE host time)\n' "$job"
+    fi
+)
+
+# Print version, size, digest and URL for the unique stable Linux package.
+ventoy_release() (
+    release_json=$(fetch --max-time 30 --max-filesize 1048576 'https://api.github.com/repos/ventoy/Ventoy/releases/latest') || return 1
+    printf '%s\n' "$release_json" | jq -er '
+        select(.draft == false and .prerelease == false) | .tag_name as $tag
+        | select($tag | test("^v[0-9]{1,3}([.][0-9]{1,3}){2}$"))
+        | ($tag[1:]) as $version | ("ventoy-" + $version + "-linux.tar.gz") as $name
+        | [.assets[] | select(.name == $name)] | select(length == 1) | .[0]
+        | select(.state == "uploaded" and (.digest | test("^sha256:[0-9a-f]{64}$")))
+        | select((.size | type) == "number" and .size > 0 and .size <= 67108864)
+        | select(.browser_download_url == ("https://github.com/ventoy/Ventoy/releases/download/" + $tag + "/" + $name))
+        | [$version, .size, .digest[7:], .browser_download_url] | @tsv
+    '
+)
+
+# Mount the given EFI device or image read-only and report its boot identity.
+ventoy_efi_identity() (
+    source=$1 directory=$2 mount_options=ro,nosuid,nodev,noexec
+    if is_file "$source"; then mount_options=$mount_options,loop; fi
+    mount -t vfat -o "$mount_options" -- "$source" "$directory" || exit 1
+    trap 'umount -- "$directory"' EXIT
+    cert=$directory/ENROLL_THIS_KEY_IN_MOKMANAGER.cer
+    is_non_empty_file "$cert" && is_non_empty_file "$directory/EFI/BOOT/BOOTX64.EFI" &&
+        is_non_empty_file "$directory/grub/grub.cfg" || exit 1
+    version=$(sed -nE 's/^[[:space:]]*set[[:space:]]+VENTOY_VERSION="([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' "$directory/grub/grub.cfg") || exit 1
+    matches_pattern "$version" '^[0-9]{1,3}(\.[0-9]{1,3}){2}$' || exit 1
+    digest=$(sha256sum < "$cert") || exit 1
+    umount -- "$directory" || exit 1
+    trap - EXIT
+    printf '%s %s\n' "$version" "${digest%% *}"
+)
+
+# List mountpoints for the supplied major:minor IDs across process namespaces.
+disk_mounts() (
+    node_ids=$1
+    # Check mount namespaces as well as the host before handing off a raw disk.
+    for mount_info in /proc/[0-9]*/mountinfo; do
+        awk -v ids="$node_ids" 'index(" " ids " ", " " $3 " ") { print $3, $5 }' "$mount_info" 2>/dev/null || {
+            # A process may exit between glob expansion and inspection.
+            if [ -e "$mount_info" ]; then return 1; fi
+        }
+    done
+)
+
+# Unpack the selected Ventoy release only after matching its published size and digest.
+fetch_ventoy_package() (
+    workspace=$1 version=$2 bytes=$3 checksum=$4 url=$5
+    ge "$(free_bytes "$workspace")" "$((bytes + 201326592))" ||
+        { error 'Insufficient host scratch space for the Ventoy package.'; return 1; }
+    fetch --max-time 300 --max-filesize "$bytes" --output "$workspace/release.tar.gz" "$url" || return 1
+    if str_ne "$(stat -c %s -- "$workspace/release.tar.gz")" "$bytes" ||
+       ! matches_hash 256 "$checksum" "$workspace/release.tar.gz"; then
+        error 'Ventoy release SHA-256 or size verification failed.'
+        return 1
+    fi
+    tar --no-same-owner --no-same-permissions -xzf "$workspace/release.tar.gz" -C "$workspace" || return 1
+    [ -f "$workspace/ventoy-$version/Ventoy2Disk.sh" ] &&
+       str_eq "$(cat -- "$workspace/ventoy-$version/ventoy/version")" "$version"
+)
+
+# Distinguish an empty directory from a failed inspection before an erase.
+empty_directory() (
+    is_dir "$1" || return 1
+    child=$(find "$1" -mindepth 1 -maxdepth 1 -print -quit) || return 1
+    is_empty "$child"
+)
+
+# Hold the whole disk against concurrent udev probes during partition writes.
+# Close fd 6 or exit the writer subshell to release it before verification.
+lock_disk() {
+    exec 6<"$1" || exit 1
+    flock -x -w 10 6 || fatal_error "Could not lock $1 for the Ventoy write."
+}
+
+# Debian's libparted waits for udev while our lock defers those same events.
+# Limit that wait to a poll only inside the locked installer. Forward all
+# other udevadm calls unchanged, then let the caller verify the real disk.
+bound_udev_wait() {
+    command_exists udevadm || return 0
+    ventoy_udevadm=$(command -v udevadm) || exit 1
+    case $ventoy_udevadm in /*) ;; *) fatal_error 'Expected an absolute udevadm path.' ;; esac
+    export ventoy_udevadm
+    udev_bin=$(realpath -e -- "$1")/bin || exit 1
+    mkdir -m 700 -- "$udev_bin" || exit 1
+    cat > "$udev_bin/udevadm" <<'UDEV' || exit 1
+#!/bin/sh
+if [ "$#" = 1 ] && [ "$1" = settle ]; then
+    export SYSTEMD_LOG_LEVEL=crit
+    set -- settle --timeout=0
+fi
+exec "$ventoy_udevadm" "$@"
+UDEV
+    chmod 700 "$udev_bin/udevadm" || exit 1
+    export PATH="$udev_bin:$PATH"
+}
+
+# Preview the selected whole USB. Only an explicit erase can install GPT and mount it.
+initialize_ventoy() (
+    set -e
+    by_id=$1
+    { str_eq "$uid" 0 && matches_pattern "$by_id" '^/dev/disk/by-id/usb-[A-Za-z0-9_.:+-]+$' &&
+       ! matches_pattern "$by_id" '^.*-part[0-9]+$' && [ -L "$by_id" ]; } ||
+        fatal_error 'Initialization requires root and the USB whole-disk /dev/disk/by-id/usb-* link.'
+    disk=$(realpath -e -- "$by_id")
+    { matches_pattern "$disk" '^/dev/[A-Za-z0-9_-]+$' && [ -b "$disk" ] &&
+       str_eq "$(lsblk -ndo TYPE -- "$disk")" 'disk' && str_eq "$(lsblk -ndo TRAN -- "$disk")" 'usb' &&
+       str_eq "$(blockdev --getro "$disk")" 0 && str_eq "$(blockdev --getss "$disk")" 512; } ||
+        fatal_error 'Expected a writable USB disk with 512-byte logical sectors.'
+    sequence=$(blockdev --getdiskseq "$disk")
+    report=$(printf '%s' "$by_id" | sha256sum)
+    exec 7>>"/run/ventoy-init-${report%% *}.lock"
+    flock -n 7 || fatal_error 'Another initialization is running for this USB.'
+
+    # Recheck the by-id link, disk generation, consumers and mountpoint immediately before erase.
+    safe_to_install() (
+        live_id=$(realpath -e -- "$by_id") || return 1
+        live_sequence=$(blockdev --getdiskseq "$disk") || return 1
+        str_eq "$live_id" "$disk" && str_eq "$live_sequence" "$sequence" &&
+           empty_directory "$root" &&
+            ! findmnt -rn -M "$root" >/dev/null || return 1
+        rows=$(lsblk -nrpo NAME,TYPE,MAJ:MIN -- "$disk") || return 1
+        is_non_empty "$rows" || return 1
+        swaps=$(swapon --noheadings --raw --show=NAME) || return 1
+        ids=''
+        while read -r node type identifier; do
+            { str_eq "$type" 'disk' || str_eq "$type" 'part'; } || return 1
+            matches_pattern "$identifier" '^[0-9]+:[0-9]+$' && empty_directory "/sys/dev/block/$identifier/holders/" ||
+                return 1
+            if printf '%s\n' "$swaps" | grep -Fx -- "$node" >/dev/null; then return 1; fi
+            ids="$ids $identifier"
+        done <<EOF
+$rows
+EOF
+        mounts=$(disk_mounts "$ids") || return 1
+        is_empty "$mounts" || return 1
+        # The upstream installer identifies mounts by device-name prefix.
+        for node in /sys/class/block/"${disk##*/}"*; do
+            printf '%s\n' "$rows" | awk -v path="/dev/${node##*/}" '$1 == path { found=1 } END { exit !found }' || return 1
+        done
+    )
+
+    safe_to_install ||
+        fatal_error 'The USB is in use, its identity changed, or the mountpoint is occupied.'
+    lsblk -dn -o PATH,SIZE,MODEL,SERIAL -- "$disk" >&2
+    if ! is_true "$erase"; then
+        printf 'Preview only. Add --erase to replace the partition table on %s.\n' "$by_id" >&2
+        exit 0
+    fi
+
+    for node in parted mkfs.vfat tar xz mount blkid; do
+        command_exists "$node" ||
+            fatal_error "Initialization requires $node (the parted and dosfstools packages on Debian/PVE)."
+    done
+    workspace=$(mktemp -d -- "${TMPDIR:-/var/tmp}/ventoy-init.XXXXXXXX")
+    trap 'rm -rf -- "$workspace"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    release=$(ventoy_release) || fatal_error 'Could not resolve an official Ventoy release with SHA-256.'
+    read -r version bytes checksum url <<EOF
+$release
+EOF
+    fetch_ventoy_package "$workspace" "$version" "$bytes" "$checksum" "$url"
+    package=$workspace/ventoy-$version
+    (
+        lock_disk "$disk"
+        safe_to_install ||
+            fatal_error 'The USB or mountpoint changed during release verification.'
+        bound_udev_wait "$workspace"
+        cd -- "$package" || exit 1
+        printf 'y\ny\n' | LC_ALL=C sh ./Ventoy2Disk.sh -i -g -s "$disk"
+    ) >&2 || fatal_error 'Ventoy setup stopped. Inspect the USB before retrying.'
+
+    # Closing the disk may rescan both partitions. Wait for their signatures too.
+    if command_exists udevadm; then
+        udevadm settle --timeout=10 || debug 'Checking the USB directly while other udev events may be pending.'
+    fi
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        debug "Checking partition visibility (attempt $attempt)"
+        { str_eq "$(realpath -e -- "$by_id")" "$disk" && str_eq "$(blockdev --getdiskseq "$disk")" "$sequence"; } ||
+            fatal_error 'The USB changed during setup.'
+        rows=$(lsblk -nrpo NAME,TYPE,PARTN -- "$disk")
+        data=$(printf '%s\n' "$rows" | awk '$2 == "part" && $3 == 1 { print $1 }')
+        efi=$(printf '%s\n' "$rows" | awk '$2 == "part" && $3 == 2 { print $1 }')
+        if [ -b "$data" ] && [ -b "$efi" ] &&
+           str_eq "$(blkid -p -s PTTYPE -o value -- "$disk")" 'gpt' &&
+           str_eq "$(blkid -p -s TYPE -o value -- "$data")" 'exfat' &&
+           str_eq "$(blkid -p -s LABEL -o value -- "$efi")" 'VTOYEFI'; then break; fi
+        if eq "$attempt" 10; then fatal_error 'Could not verify the new Ventoy partitions.'; fi
+        sleep 1
+    done
+    report=$(cd -- "$package" && LC_ALL=C sh ./Ventoy2Disk.sh -l "$disk")
+    printf '%s\n' "$report" | grep -Eq 'Secure Boot Support[[:space:]]*:[[:space:]]*YES' ||
+        fatal_error 'Ventoy did not report Secure Boot support enabled after setup.'
+    new_partition=$(blkid -p -s PART_ENTRY_UUID -o value -- "$data")
+    matches_pattern "$new_partition" "$partition_pattern" && empty_directory "$root" &&
+        ! findmnt -rn -M "$root" >/dev/null || exit 1
+    mount -t exfat -o nosuid,nodev,noexec -- "$data" "$root"
+    str_eq "$(findmnt -n -M "$root" -o SOURCE)" "$data" || exit 1
+    mkdir -p -- "$root/ventoy"
+    printf '%s\n' "$secure_boot_policy" > "$root/ventoy/ventoy.json"
+    if str_ne "$layout_mode" 'flat'; then mkdir -p -- "$root/iso-files" "$root/qcow2-files"; fi
+    sync -f "$root"
+    assert_media "$new_partition"
+    printf 'Initialized Ventoy %s. Data partition PARTUUID is %s.\n' "$version" "$new_partition" >&2
+    printf '%s\n' "$new_partition"
+)
+
+# Reject outstanding transactions that require manual recovery.
+check_recovery_state() (
+    for pending in "$state_dir"/*.rollback "$state_dir"/*.rollback.publish "$state_dir"/*.download.part "$state_dir"/*.download.part.owner; do
+        { [ -e "$pending" ] || [ -L "$pending" ]; } || continue
+        printf 'Host recovery or resume state still pending: %s\n' "$pending" >&2
+        return 1
+    done
+    return 0
+)
+
+# Stop before overwriting a bootloader backup from an interrupted upgrade.
+require_no_boot_recovery() {
+    if { [ -e "$state_dir/boot-recovery" ] || [ -L "$state_dir/boot-recovery" ]; }; then
+        error "Resolve existing bootloader recovery state at $state_dir/boot-recovery first."
+        return 1
+    fi
+}
+
+# Inspect the existing GPT pair and upgrade only in update mode with a recovery copy.
+update_ventoy() (
+    action=$1
+    backup='' detached=0
+    str_eq "$uid" 0 || fatal_error 'Ventoy bootloader maintenance requires root.'
+    require_no_boot_recovery || exit 1
+    mount_record=$(findmnt -n -M "$root" -o SOURCE,OPTIONS) || exit 1
+    read -r data mount_options <<EOF
+$mount_record
+EOF
+    data=$(realpath -e -- "$data") || exit 1
+    parent=$(lsblk -ndo PKNAME -- "$data") || exit 1
+    matches_pattern "$parent" '^[A-Za-z0-9_-]+$' || exit 1
+    disk=/dev/$parent
+    rows=$(lsblk -bnrpo NAME,TYPE,PARTN,START,SIZE -- "$disk") || exit 1
+    efi=$(printf '%s\n' "$rows" | awk '$2 == "part" && $3 == 2 && $5 == 33554432 {print $1}')
+    { [ -b "$disk" ] && [ -b "$data" ] && [ -b "$efi" ] && str_eq "$(lsblk -ndo TRAN -- "$disk")" 'usb' &&
+       str_eq "$(lsblk -ndo PTTYPE -- "$disk")" 'gpt' && str_eq "$(blockdev --getss "$disk")" 512 &&
+       str_eq "$(blockdev --getro "$disk")" 0 && str_eq "$(printf '%s\n' "$rows" | wc -l)" 3 &&
+       str_eq "$(printf '%s\n' "$rows" | awk -v device="$data" '$1 == device && $2 == "part" && $3 == 1 && $4 >= 2048 {print $1}')" "$data" &&
+       str_eq "$(printf '%s\n' "$rows" | awk '$2 == "disk" {size=$3} $2 == "part" && $3 == 1 {end1=$4*512+$5}
+              $2 == "part" && $3 == 2 {start2=$4*512; end2=start2+$5}
+              END {print (end1 > 0 && start2 >= end1 && end2 < size)}')" 1 &&
+       str_eq "$(blkid -p -s TYPE -o value -- "$efi")" 'vfat' && str_eq "$(blkid -p -s LABEL -o value -- "$efi")" 'VTOYEFI'; } ||
+        fatal_error 'Expected a writable GPT Ventoy USB with the standard two-partition layout.'
+    data_id=$(lsblk -ndo MAJ:MIN -- "$data")
+    efi_id=$(lsblk -ndo MAJ:MIN -- "$efi")
+    disk_id=$(lsblk -ndo MAJ:MIN -- "$disk")
+    sequence=$(blockdev --getdiskseq "$disk")
+    layout=$(lsblk -bnrpo NAME,START,SIZE -- "$disk")
+    media_uuid=$(blkid -p -s UUID -o value -- "$data")
+    efi_partition=$(blkid -p -s PART_ENTRY_UUID -o value -- "$efi")
+    # Reject disconnects or device-number reuse while the data partition is unmounted.
+    same_disk() (
+        str_eq "$(blockdev --getdiskseq "$disk")" "$sequence" &&
+           str_eq "$(lsblk -bnrpo NAME,START,SIZE -- "$disk")" "$layout" &&
+           str_eq "$(blkid -p -s PART_ENTRY_UUID -o value -- "$data")" "$partition" &&
+           str_eq "$(blkid -p -s PART_ENTRY_UUID -o value -- "$efi")" "$efi_partition" &&
+           str_eq "$(blkid -p -s UUID -o value -- "$data")" "$media_uuid"
+    )
+    workspace=$(mktemp -d -- "${TMPDIR:-/var/tmp}/ventoy-boot.XXXXXXXX") || exit 1
+    # The EXIT trap also calls this on an interrupted write.
+    # shellcheck disable=SC2317
+    # Restore mount state on exit and retain recovery evidence after a failed update.
+    cleanup_boot() {
+        cleanup_status=$?
+        if eq "$detached" 1; then
+            exec 6<&-
+            if same_disk && ! findmnt -rn -M "$root" >/dev/null &&
+               mount -t exfat -o "$mount_options" -- "$data" "$root" && assert_media; then
+                :
+            else
+                error "Could not safely remount and verify $root."
+                cleanup_status=1
+            fi
+        fi
+        if findmnt -rn -M "$workspace/efi" >/dev/null; then umount -- "$workspace/efi" || exit 1; fi
+        rm -rf -- "$workspace" || cleanup_status=1
+        if is_non_empty "$backup"; then
+            if eq "$cleanup_status" 0; then
+                rm -f -- "$backup/disk-start.bin" "$backup/vtoyefi.img" "$backup/identity.txt" "$backup/SHA256SUMS" "$backup/update.log" &&
+                    rmdir -- "$backup" || cleanup_status=1
+            fi
+            if ne "$cleanup_status" 0; then warn "Ventoy recovery files retained at $backup."; fi
+        fi
+        exit "$cleanup_status"
+    }
+    trap cleanup_boot EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    scratch_id=$(findmnt -n -T "$workspace" -o MAJ:MIN)
+    { is_non_empty "$scratch_id" && str_ne "$scratch_id" "$data_id" && str_ne "$scratch_id" "$efi_id"; } ||
+        fatal_error 'Ventoy bootloader scratch space must be on the host.'
+    mkdir -- "$workspace/efi" || exit 1
+    identity=$(ventoy_efi_identity "$efi" "$workspace/efi") ||
+        fatal_error 'Could not verify the installed Ventoy EFI version and enrollment certificate.'
+    read -r current old_cert <<EOF
+$identity
+EOF
+    report=$(ventoy_release) || fatal_error 'Could not resolve an official Ventoy release with SHA-256.'
+    read -r latest bytes checksum url <<EOF
+$report
+EOF
+    if str_eq "$current" "$latest"; then
+        printf 'Current: Ventoy %s on %s\n' "$current" "$disk"
+        exit 0
+    fi
+    str_eq "$(printf '%s\n' "$current" "$latest" | sort -V | tail -n 1)" "$latest" ||
+        fatal_error "Refusing a Ventoy downgrade from $current to $latest."
+    printf 'Available: Ventoy %s -> %s on %s\n' "$current" "$latest" "$disk"
+    str_eq "$action" '--update-ventoy' || exit 0
+
+    scratch_id=$(findmnt -n -T "$state_dir" -o MAJ:MIN)
+    { is_non_empty "$scratch_id" && str_ne "$scratch_id" "$data_id" && str_ne "$scratch_id" "$efi_id"; } ||
+        fatal_error 'Ventoy bootloader recovery files must be stored on the host.'
+    # The upstream updater looks for mounts by device-name prefix.
+    for node in /sys/class/block/"$parent"*; do
+        case /dev/${node##*/} in
+            "$disk"|"$data"|"$efi") ;;
+            *) error "Ventoy's device prefix also matches ${node##*/}; refusing a raw update."; exit 1 ;;
+        esac
+    done
+
+    check_recovery_state || exit 1
+    ge "$(free_bytes "$state_dir")" 67108864 ||
+        fatal_error 'Insufficient host space for Ventoy recovery files.'
+    fetch_ventoy_package "$workspace" "$latest" "$bytes" "$checksum" "$url" || exit 1
+    package=$workspace/ventoy-$latest
+    # The vendor updater writes exactly 32 MiB of this image to VTOYEFI.
+    xz -dc -- "$package/ventoy/ventoy.disk.img.xz" > "$workspace/efi.img" || exit 1
+    str_eq "$(stat -c %s -- "$workspace/efi.img")" 33554432 || exit 1
+    identity=$(ventoy_efi_identity "$workspace/efi.img" "$workspace/efi") || exit 1
+    read -r candidate new_cert <<EOF
+$identity
+EOF
+    { str_eq "$candidate" "$latest" && str_eq "$new_cert" "$old_cert"; } ||
+        fatal_error 'The candidate EFI version or enrollment certificate changed. Review the release and firmware enrollment first.'
+
+    same_disk && assert_media || exit 1
+    report=$(cd -- "$package" && LC_ALL=C sh ./Ventoy2Disk.sh -l "$disk") || exit 1
+    printf '%s\n' "$report" | grep -Eq 'Secure Boot Support[[:space:]]*:[[:space:]]*YES' ||
+        fatal_error 'Ventoy reports that Secure Boot support is disabled.'
+    lock_disk "$disk"
+    same_disk && assert_media || exit 1
+    umount -- "$root" || exit 1
+    detached=1
+    mounts=$(disk_mounts "$disk_id $data_id $efi_id") || exit 1
+    if is_non_empty "$mounts" || ! same_disk; then
+        error "Ventoy disk is mounted elsewhere or changed: $mounts"
+        exit 1
+    fi
+
+    mkdir -m 700 -- "$state_dir/boot-recovery" || exit 1
+    backup=$state_dir/boot-recovery
+    printf '%s\n' "Disk sequence: $sequence" "Ventoy: $current -> $latest" \
+        "Data PARTUUID: $partition" "EFI PARTUUID: $efi_partition" "$layout" > "$backup/identity.txt" || exit 1
+    dd if="$disk" of="$backup/disk-start.bin" bs=1M count=1 iflag=fullblock conv=fsync status=none || exit 1
+    dd if="$efi" of="$backup/vtoyefi.img" bs=1M count=32 iflag=fullblock conv=fsync status=none || exit 1
+    str_eq "$(stat -c %s -- "$backup/disk-start.bin")" 1048576 && str_eq "$(stat -c %s -- "$backup/vtoyefi.img")" 33554432 || exit 1
+    (cd -- "$backup" && sha256sum disk-start.bin vtoyefi.img > SHA256SUMS) || exit 1
+    sync -f "$backup" || exit 1
+    mounts=$(disk_mounts "$disk_id $data_id $efi_id") || exit 1
+    same_disk && is_empty "$mounts" || exit 1
+    if ! (cd -- "$package" && printf 'y\n' | LC_ALL=C sh ./Ventoy2Disk.sh -u -s "$disk") > "$backup/update.log" 2>&1; then
+        cat -- "$backup/update.log" >&2
+        exit 1
+    fi
+    exec 6<&-
+    # The vendor refreshes GPT attributes and Linux may briefly rescan the partition nodes.
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        debug "Checking partition visibility (attempt $attempt)"
+        if same_disk 2>/dev/null; then break; fi
+        sleep 1
+    done
+    if ! same_disk 2>/dev/null; then
+        error 'The disk or partition identity could not be reverified after the update.'
+        {
+            printf 'Original disk sequence: %s\nOriginal layout:\n%s\n' "$sequence" "$layout"
+            printf 'Original data PARTUUID and UUID: %s %s\nOriginal EFI PARTUUID: %s\n' "$partition" "$media_uuid" "$efi_partition"
+            printf 'Observed disk sequence: '
+            blockdev --getdiskseq "$disk" || :
+            lsblk -bnrpo NAME,START,SIZE -- "$disk" || :
+            blkid -p -- "$data" "$efi" || :
+        } >> "$backup/update.log" 2>&1
+        exit 1
+    fi
+    installed=$(ventoy_efi_identity "$efi" "$workspace/efi") ||
+        fatal_error 'Could not read the updated Ventoy EFI partition.'
+    report=$(cd -- "$package" && LC_ALL=C sh ./Ventoy2Disk.sh -l "$disk") ||
+        fatal_error 'Could not query the updated Ventoy installation.'
+    if str_ne "$installed" "$identity" || ! printf '%s\n' "$report" | grep -Eq 'Secure Boot Support[[:space:]]*:[[:space:]]*YES'; then
+        error 'Post-update Ventoy version, enrollment certificate, or Secure Boot verification failed.'
+        exit 1
+    fi
+    mount -t exfat -o "$mount_options" -- "$data" "$root" || exit 1
+    detached=0
+    assert_media || exit 1
+    printf 'Updated: Ventoy %s on %s with Secure Boot support enabled\n' "$latest" "$disk"
+)
+
+# Read publisher sums on stdin. Print the newest matching digest and safe filename.
+checksum_entry() (
+    pattern=$1 algorithm=$2
+    entries=$(VENTOY_PATTERN="$pattern" awk -v digits="$((algorithm / 4))" '
+        { name=$2; sub(/^\*/, "", name) }
+        length($1)==digits && $1 ~ /^[[:xdigit:]]+$/ &&
+            name ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && name ~ ENVIRON["VENTOY_PATTERN"] {
+            print tolower($1),name
+        }
+    ') || return 1
+    sorted=$(printf '%s\n' "$entries" | sort -k2,2V) || return 1
+    printf '%s\n' "$sorted" | tail -n 1
+)
+
+# Restrict the HTTP exception to independently authenticated Microsoft payloads.
+fetch_verified_source() (
+    for url do :; done
+    if startswith http:// "$url" && matches_pattern "$url" "$microsoft_delivery_url"; then
+        curl -q --fail --silent --show-error --proto '=http' --connect-timeout 20 --retry 2 "$@"
+    else
+        fetch "$@"
+    fi
+)
+
+# Print the HTTPS equivalent when reachable, otherwise preserve the delivery URL.
+prefer_https() (
+    url=$1
+    if startswith http:// "$url"; then
+        secure=https://${url#http://}
+        if fetch --head --max-time 10 --output /dev/null "$secure" 2>/dev/null; then
+            url=$secure
+        fi
+    fi
+    printf '%s\n' "$url"
+)
+
+# Validate the Microsoft catalogue and select the newest unambiguous en-US AMD64 ESD.
+resolve_windows_esd() (
+    index=$1
+    if ! check_tools bsdtar python3 openssl; then
+        error 'Windows ESD discovery requires bsdtar, python3, and openssl.'
+        exit 1
+    fi
+    workspace=$(mktemp -d -- "${TMPDIR:-/var/tmp}/ventoy-mct.XXXXXXXX") || exit 1
+    trap 'rm -f -- "$workspace/products.xml" "$workspace/products.cab" "$workspace/microsoft-root.crt" "$workspace/microsoft-root.pem"; rmdir -- "$workspace"' EXIT
+    fetch --max-time 20 --max-filesize 16384 --output "$workspace/microsoft-root.crt" \
+        'https://www.microsoft.com/pki/certs/MicRooCerAut2011_2011_03_22.crt' || exit 1
+    matches_hash 256 '847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61' "$workspace/microsoft-root.crt" ||
+        fatal_error 'Microsoft Update root CA SHA-256 mismatch.'
+    openssl x509 -inform DER -in "$workspace/microsoft-root.crt" -out "$workspace/microsoft-root.pem" || exit 1
+    request='{"Products":"PN=Windows.Products.Cab.amd64&V=0.0.0.0","DeviceAttributes":"DUScan=1;OSVersion=10.0.26100.1"}'
+    response=$(fetch --max-time 30 --max-filesize 1048576 --cacert "$workspace/microsoft-root.pem" \
+        --header 'Accept: application/json' --header 'Content-Type: application/json' --data "$request" "$index") || exit 1
+    row=$(printf '%s\n' "$response" | jq -er '
+        [if type == "array" then .[] else . end |
+         .FileLocations[]? | select(.FileName == "products.cab" and .ContentType == "Metadata")]
+        | select(length == 1) | .[0] | [.Url,.Size,.Digest] | @tsv
+    ') || exit 1
+    IFS="$tab" read -r url bytes digest <<EOF || exit 1
+$row
+EOF
+    matches_pattern "$url" "$microsoft_delivery_url" &&
+       matches_pattern "$bytes" '^[1-9][0-9]{0,7}$' || exit 1
+    digest=$(printf '%s' "$digest" | base64 -d | od -An -tx1 | tr -d ' \n') || exit 1
+    matches_pattern "$digest" '^[0-9a-f]{64}$' || exit 1
+    catalog=$workspace/products.cab
+    url=$(prefer_https "$url")
+    fetch_verified_source --max-time 45 --max-filesize "$bytes" --output "$catalog" "$url" || exit 1
+    if str_ne "$(stat -c %s -- "$catalog")" "$bytes" || ! matches_hash 256 "$digest" "$catalog"; then
+        error 'Microsoft products.cab SHA-256 or size verification failed.'
+        exit 1
+    fi
+    bsdtar -xOf "$catalog" products.xml > "$workspace/products.xml" || exit 1
+    entry=$(python3 -c '
+import re
+import sys
+from urllib.parse import urlsplit
+from xml.etree import ElementTree
+
+images = set()
+for item in ElementTree.parse(sys.stdin.buffer).iter("File"):
+    name = item.findtext("FileName", "")
+    release = re.fullmatch(r"(\d+\.\d+)\.[a-z0-9_.-]+_CLIENTCONSUMER_RET_x64FRE_en-us\.esd", name, re.I)
+    if not release or item.findtext("LanguageCode", "").lower() != "en-us":
+        continue
+    if item.findtext("Architecture", "").lower() not in {"x64", "amd64"}:
+        continue
+    digest = item.findtext("Sha256", "").lower()
+    size = item.findtext("Size", "")
+    url = item.findtext("FilePath", "")
+    parsed = urlsplit(url)
+    if not re.fullmatch(r"[0-9a-f]{64}", digest) or not re.fullmatch(r"[1-9][0-9]{0,11}", size):
+        continue
+    if parsed.netloc not in {"dl.delivery.mp.microsoft.com", "tlu.dl.delivery.mp.microsoft.com"}:
+        continue
+    if parsed.scheme not in {"http", "https"} or not parsed.path.endswith("/" + name):
+        continue
+    images.add((release[1], digest, url, size))
+
+if not images:
+    sys.exit("No matching en-US AMD64 consumer ESD with a published SHA-256")
+newest = max(tuple(map(int, image[0].split("."))) for image in images)
+selected = [image for image in images if tuple(map(int, image[0].split("."))) == newest]
+if len(selected) != 1:
+    sys.exit("Ambiguous Windows ESD for the selected build")
+build, digest, url, size = selected[0]
+print(digest, build, url, size)
+' < "$workspace/products.xml") || exit 1
+    read -r digest row url bytes <<EOF || exit 1
+$entry
+EOF
+    matches_pattern "$url" "$microsoft_delivery_url" || exit 1
+    url=$(prefer_https "$url")
+    if startswith http:// "$url"; then
+        warn 'Microsoft serves this AMD64 ESD over HTTP. Its expected SHA-256 came from the verified MCT catalog.'
+    fi
+    printf '%s %s %s %s\n' "$digest" "$row" "$url" "$bytes"
+)
+
+# Accept only an ISO link on an approved Microsoft download host.
+official_windows_iso_url() {
+    matches_pattern "$1" '^https://(software(-static)?\.download\.prss\.microsoft\.com|software-download\.microsoft\.com)/[^[:space:]]+$'
+}
+
+# Print checksum, release, URL and byte count for one normalized source.
+resolve_image() (
+    provider=$1 base=$2 index=$3 selector=$4 algorithm=$5 approved=$6
+    bytes=0
+    if str_eq "$provider" 'windows-esd'; then
+        resolve_windows_esd "$index"
+        return
+    fi
+    if ! matches_pattern "$provider" '^(server-eval|local|pinned)$'; then
+        catalog=$(fetch --max-time 90 --max-filesize 2097152 "$index") || return 1
+    fi
+    case "$provider" in
+        local|pinned)
+            checksum=$approved
+            label=$provider
+            url=$base
+            if str_eq "$provider" 'local'; then url=local-artifact; fi
+            ;;
+        sums)
+            entry=$(printf '%s\n' "$catalog" | checksum_entry "$selector" "$algorithm")
+            is_non_empty "$entry" || return 1
+            read -r checksum name <<EOF
+$entry
+EOF
+            url=$base/$name
+            label=$name
+            ;;
+        sidecar)
+            names=$(printf '%s\n' "$catalog" | VENTOY_PATTERN="$selector" awk '
+                { while (match($0, /href="[A-Za-z0-9._-]+"/)) {
+                    name=substr($0,RSTART+6,RLENGTH-7)
+                    if (name ~ ENVIRON["VENTOY_PATTERN"]) print name
+                    $0=substr($0,RSTART+RLENGTH)
+                }}
+            ') || return 1
+            sorted=$(printf '%s\n' "$names" | sort -Vu) || return 1
+            name=$(printf '%s\n' "$sorted" | tail -n 1) || return 1
+            is_non_empty "$name" || return 1
+            url=$base/$name
+            label=$name
+            sidecar=$(fetch --max-time 90 --max-filesize 4096 "$url.sha$algorithm") || return 1
+            checksum=$(printf '%s\n' "$sidecar" |
+                awk -v name="$name" '
+                    { sub(/\r$/, "") }
+                    NF {
+                        if (++rows > 1 || NF > 2 || (NF == 2 && $2 != name && $2 != "*" name)) exit 1
+                        print tolower($1)
+                    }
+                    END { if (rows != 1) exit 1 }
+                ') || return 1
+            ;;
+        github)
+            asset=$(printf '%s\n' "$catalog" | jq -er --arg name "$selector" --arg base "$base/" '
+                select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
+                | .tag_name as $tag
+                | [.assets[] | select(.name == $name and .browser_download_url == ($base + $tag + "/" + $name))]
+                | select(length == 1) | .[0]
+                | select(.size > 0)
+                | [(.digest | select(startswith("sha256:")) | sub("^sha256:"; "")), $tag, .size] | @tsv
+            ') || return 1
+            read -r checksum label bytes <<EOF
+$asset
+EOF
+            url=$base/$label/$selector
+            ;;
+        windows11)
+            # Select Microsoft's English (US) x64 retail hash, not the International or Arm64 row.
+            entry=$(printf '%s\n' "$catalog" | grep -ioE '<td>[[:space:]]*English 64-bit[[:space:]]*</td>[[:space:]]*<td>[[:xdigit:]]{64}</td>') || return 1
+            checksum=$(printf '%s\n' "$entry" | grep -ioE '[[:xdigit:]]{64}' | tr '[:upper:]' '[:lower:]')
+            label=Windows-11-x64-en-US
+            url=${VENTOY_WINDOWS11_URL:--}
+            if [ -n "${VENTOY_WINDOWS11_ISO:-}" ]; then
+                url=local-win11
+            elif str_ne "$url" '-' && ! official_windows_iso_url "$url"; then
+                error 'VENTOY_WINDOWS11_URL must be a Microsoft ISO download URL.'
+                return 1
+            fi
+            ;;
+        server-eval)
+            asset=$(fetch --head --max-time 90 --output /dev/null --write-out '%{url_effective}' "$base") || return 1
+            if ! string_match "https://software-static.download.prss.microsoft.com/*/$selector" "$asset"; then
+                error 'Microsoft changed the Server 2025 Eval download. Review the release and approve its SHA-256 in the manifest.'
+                return 1
+            fi
+            checksum=$approved
+            label=$selector
+            url=$asset
+            ;;
+        *) return 1 ;;
+    esac
+    str_eq "${#checksum}" "$((algorithm / 4))" && matches_pattern "$checksum" '^[0-9a-f]+$' || return 1
+    matches_pattern "$bytes" '^(0|[1-9][0-9]{0,11})$' || return 1
+    printf '%s %s %s %s\n' "$checksum" "$label" "$url" "$bytes"
+)
+
+# Print the requested SHA digest for a file, propagating read errors.
+file_hash() (
+    result=$("sha$1sum" < "$2") || return 1
+    printf '%s\n' "${result%% *}"
+)
+
+# Compare an algorithm, expected digest and file. A failed read never matches.
+matches_hash() {
+    is_file "$3" && [ ! -L "$3" ] && str_eq "$(file_hash "$1" "$3")" "$2"
+}
+
+# Print available bytes on the filesystem containing the supplied path.
+free_bytes() (
+    space_report=$(df -PB1 -- "$1") || return 1
+    printf '%s\n' "$space_report" | awk 'NR==2 && $4 ~ /^[0-9]+$/ { print $4; ok=1 } END { exit !ok }'
+)
+
+# Bound raw expansion in host scratch space and validate the resulting QCOW2.
+convert_image() (
+    source=$1 workspace=$2
+    if ! check_tools zstd qemu-img; then
+        error 'Talos conversion requires zstd and qemu-img.'
+        return 1
+    fi
+    python3 -c '
+import os, resource, sys
+limit = 6 * 1024**3
+resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+os.execvp("zstd", ["zstd", "-dc", "--", sys.argv[1]])
+' "$source" > "$workspace/source.raw" &&
+        qemu-img convert -c -f raw -O qcow2 "$workspace/source.raw" "$workspace/converted.qcow2" &&
+        qemu-img check -q -f qcow2 "$workspace/converted.qcow2" &&
+        qemu-img compare -q -f raw -F qcow2 "$workspace/source.raw" "$workspace/converted.qcow2"
+)
+
+# Check AMD64 setup indexes and assemble a bootable ISO in the transaction directory.
+convert_windows_esd() (
+    source=$1 workspace=$2 tree=$2/iso-tree
+    if ! check_tools wimlib-imagex xorriso; then
+        error 'Windows ESD conversion requires wimlib-imagex and xorriso.'
+        return 1
+    fi
+    wimlib-imagex info "$source" --xml > "$workspace/wim.xml" || return 1
+    image_count=$(python3 -c '
+import sys
+from xml.etree import ElementTree
+
+images = ElementTree.parse(sys.stdin.buffer).getroot().findall("IMAGE")
+if len(images) < 4 or any(
+    image.get("INDEX") != str(index) or image.findtext("WINDOWS/ARCH") != "9"
+    for index, image in enumerate(images[1:], start=2)
+):
+    sys.exit("Expected Windows setup and installation images for AMD64")
+print(len(images))
+' < "$workspace/wim.xml") || return 1
+    mkdir -- "$tree"
+    wimlib-imagex apply "$source" 1 "$tree" --quiet
+    { is_dir "$tree/sources" && [ ! -e "$tree/sources/boot.wim" ] && [ ! -e "$tree/sources/install.esd" ] &&
+       [ ! -e "$tree/sources/install.wim" ]; } ||
+        { error 'Unexpected Windows ESD setup layout.'; return 1; }
+    wimlib-imagex export "$source" 2 "$tree/sources/boot.wim" --compress=LZX --quiet
+    wimlib-imagex export "$source" 3 "$tree/sources/boot.wim" --boot --quiet
+    index=4
+    while le "$index" "$image_count"; do
+        wimlib-imagex export "$source" "$index" "$tree/sources/install.esd" --compress=LZMS --solid --quiet
+        index=$((index + 1))
+    done
+    boot_image=$(find "$tree/boot" -maxdepth 1 -type f -iname 'etfsboot.com')
+    efi_image=$(find "$tree/efi" -type f -ipath '*/microsoft/boot/efisys.bin')
+    { is_file "$boot_image" && is_file "$efi_image"; } ||
+        { error 'The source did not contain both Windows El Torito boot images.'; return 1; }
+    xorriso -as mkisofs -quiet -iso-level 3 -J -joliet-long -R -V WIN11_X64_EN_US \
+        -b "${boot_image#"$tree"/}" -no-emul-boot -boot-load-size 8 \
+        -eltorito-alt-boot -e "${efi_image#"$tree"/}" -no-emul-boot \
+        -o "$workspace/converted.iso" "$tree"
+    report=$(xorriso -indev "$workspace/converted.iso" -report_el_torito plain 2>/dev/null)
+    printf '%s\n' "$report" | grep -Eq '^El Torito boot img[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]+UEFI[[:space:]]+y'
+)
+
+# Recovery files live outside the temporary workspace and are scoped to this partition and image.
+# Restore the original when publication failed. Retire only verified recovery data.
+recover_rollback() (
+    target=$1 legacy=$2 backup=$3 marker=$3.owner partial=$1.part
+    { [ -e "$backup" ] || [ -e "$marker" ]; } || return 0
+    if [ ! -e "$marker" ] && is_file "$backup" && [ ! -L "$backup" ]; then
+        # The write-ahead marker is committed before any USB file is removed.
+        rm -- "$backup"
+        return
+    fi
+    is_file "$backup" && [ ! -L "$backup" ] && is_file "$marker" && [ ! -L "$marker" ] || return 1
+    IFS="$tab" read -r original algorithm old_hash new_hash < "$marker" || return 1
+    { str_eq "$original" "$target" || { is_non_empty "$legacy" && str_eq "$original" "$legacy"; }; } || return 1
+    { str_eq "$algorithm" 256 || str_eq "$algorithm" 512; } || return 1
+    str_eq "${#old_hash}" "$((algorithm / 4))" && str_eq "${#new_hash}" "$((algorithm / 4))" &&
+       matches_pattern "$old_hash" '^[0-9a-f]+$' && matches_pattern "$new_hash" '^[0-9a-f]+$' || return 1
+    assert_media || return 1
+    if ! matches_hash "$algorithm" "$new_hash" "$target" &&
+       ! matches_hash "$algorithm" "$old_hash" "$original"; then
+        [ ! -e "$target" ] && [ ! -e "$original" ] || return 1
+        matches_hash "$algorithm" "$old_hash" "$backup" || return 1
+        # A rollback record alone does not establish ownership of a USB partial.
+        clear_owned_usb_partial "$target" "$backup" || return 1
+        if [ -e "$partial" ] || [ -L "$partial" ]; then
+            error "Unrecognized USB partial, preserving rollback: $partial"
+            return 1
+        fi
+        partial=$(reserve_partial "$target" "$backup") || return 1
+        assert_media && cat -- "$backup" > "$partial" &&
+            matches_hash "$algorithm" "$old_hash" "$partial" &&
+            sync -f "$partial" && mv -T -- "$partial" "$original" &&
+            sync -f "$original" || return 1
+        clear_owned_usb_partial "$target" "$backup" || return 1
+        printf 'Restored previous image: %s\n' "$original" >&2
+    fi
+    rm -- "$marker" "$backup"
+)
+
+# Print the host rollback path scoped to the active partition and target filename.
+image_backup_path() (
+    key=$(printf '%s\n' "${1#"$root"/}" | sha256sum) || return 1
+    printf '%s/%s.rollback\n' "$state_dir" "${key%% *}"
+)
+
+# Remove a partial copy only when its host marker identifies this destination.
+clear_owned_usb_partial() (
+    target=$1 marker=$2.publish
+    { [ -e "$marker" ] || [ -L "$marker" ]; } || return 0
+    is_file "$marker" && [ ! -L "$marker" ] || return 1
+    IFS="$tab" read -r destination leaf < "$marker" || return 1
+    str_eq "$destination" "$target" && assert_media || return 1
+    if is_empty "$leaf"; then
+        # Older records predate exclusive creation. They cannot prove ownership.
+        if [ -e "$target.part" ] || [ -L "$target.part" ]; then
+            error "Inspect legacy partial before retrying: $target.part"
+            return 1
+        fi
+        rm -- "$marker"
+        return
+    fi
+    matches_pattern "$leaf" '^ventoy-[A-Za-z0-9]{12}\.part$' || return 1
+    staged=${target%/*}/$leaf
+    if { [ -e "$staged" ] || [ -L "$staged" ]; }; then
+        is_file "$staged" && [ ! -L "$staged" ] || return 1
+        rm -- "$staged" && sync -f "$(dirname -- "$staged")" || return 1
+    fi
+    rm -- "$marker"
+)
+
+# Discard a resumable source once its installed output has been verified.
+retire_completed_download() (
+    algorithm=$2 checksum=$3 partial=$1.download.part marker=$1.download.part.owner
+    is_file "$marker" && [ ! -L "$marker" ] && matches_pattern "$(cat -- "$marker")" '^[0-9a-f]{64}$' || return 0
+    if [ ! -e "$partial" ] && [ ! -L "$partial" ]; then
+        rm -- "$marker"
+    elif matches_hash "$algorithm" "$checksum" "$partial"; then
+        rm -- "$partial" "$marker"
+    fi
+)
+
+# Compare device and inode, since two spellings may denote the same exFAT file.
+different_files() (
+    first=$(stat -Lc '%d:%i' -- "$1") || return 1
+    second=$(stat -Lc '%d:%i' -- "$2") || return 1
+    str_ne "$first" "$second"
+)
+
+# Retire a distinct legacy file only if its manifest digest still matches.
+remove_verified_legacy() (
+    target=$1 legacy=$2 algorithm=$3 checksum=$4
+    if is_non_empty "$legacy" && different_files "$legacy" "$target" && matches_hash "$algorithm" "$checksum" "$legacy"; then
+        assert_media || return 1
+        if is_file "$target" && [ ! -L "$target" ] && different_files "$legacy" "$target"; then
+            rm -- "$legacy" && sync -f "$target"
+        fi
+    fi
+)
+
+# Reject unexpected file types and occupied staging names before publication.
+assert_image_destination() (
+    target=$1
+    if { [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; }; then
+        error "Image destination exists and is not a regular file: $target"
+        return 1
+    fi
+)
+
+# Validate the partial against URL, length, algorithm, digest and inode.
+# $6 identifies conversion storage. The apply_image trap reads resume_owned and keep_partial.
+resume_download() {
+    source=$1 url=$2 bytes=$3 algorithm=$4 checksum=$5
+    resume_marker=$source.owner
+    if [ ! -e "$source" ] && [ ! -L "$source" ] && [ ! -e "$resume_marker" ] && [ ! -L "$resume_marker" ]; then
+        (set -o noclobber; : > "$source")
+        resume_owned=$source
+        fingerprint=$(printf '%s\n' "$url" "$bytes" "$algorithm" "$checksum" "$(stat -c '%d:%i' -- "$source")" | sha256sum)
+        (set -o noclobber; printf '%s\n' "${fingerprint%% *}" > "$resume_marker")
+    else
+        { is_file "$source" && [ ! -L "$source" ] && is_file "$resume_marker" && [ ! -L "$resume_marker" ]; } ||
+            fatal_error "Unowned partial or marker: $source"
+        fingerprint=$(printf '%s\n' "$url" "$bytes" "$algorithm" "$checksum" "$(stat -c '%d:%i' -- "$source")" | sha256sum)
+        str_eq "$(cat -- "$resume_marker")" "${fingerprint%% *}" ||
+            fatal_error "Partial belongs to another source or file: $source"
+        resume_owned=$source
+    fi
+    actual=$(stat -c %s -- "$source")
+    le "$actual" "$bytes" || fatal_error "Oversized partial: $source"
+    remaining=$((bytes - actual + 536870912))
+    state_device=$(stat -Lc %d -- "$state_dir")
+    scratch_device=$(stat -Lc %d -- "$6")
+    if str_eq "$state_device" "$scratch_device"; then
+        remaining=$((remaining + conversion_bytes))
+    fi
+    if ! ge "$(free_bytes "$state_dir")" "$remaining"; then
+        keep_partial=true
+        error "Insufficient space in resume directory $state_dir."
+        exit 1
+    fi
+    if lt "$actual" "$bytes"; then
+        if ! fetch_verified_source --retry 0 --max-time 7200 --max-filesize "$bytes" --continue-at - --output "$source" "$url"; then
+            actual=$(stat -c %s -- "$source")
+            if gt "$actual" 0 && le "$actual" "$bytes"; then
+                keep_partial=true
+                warn "Download interrupted. Kept owned partial: $source"
+            fi
+            exit 1
+        fi
+    fi
+}
+
+# Set source to a host copy or download and verify it before any conversion.
+stage_source() {
+    workspace=$1 backup=$2 url=$3 bytes=$4 algorithm=$5 checksum=$6 local_file=$7
+    source=$workspace/source.part
+    if { str_eq "$url" 'local-win11' || str_eq "$url" 'local-artifact'; }; then
+        cp -- "$local_file" "$source"
+    elif str_eq "${VENTOY_REFRESH_RESUME:-0}" 1; then
+        source=$backup.download.part
+        resume_download "$source" "$url" "$bytes" "$algorithm" "$checksum" "$workspace"
+    else
+        fetch_verified_source --max-time 7200 --max-filesize "$bytes" --output "$source" "$url"
+    fi
+    if str_ne "$(stat -c %s -- "$source")" "$bytes" || ! matches_hash "$algorithm" "$checksum" "$source"; then
+        fatal_error 'Publisher checksum or size verification failed.'
+    fi
+}
+
+# Set output and digest for the verified original or the selected conversion.
+prepare_output() {
+    source=$1 workspace=$2 transform=$3 algorithm=$4 checksum=$5
+    output=$source
+    digest=$checksum
+    if str_eq "$transform" 'qcow2'; then
+        convert_image "$source" "$workspace"
+        output=$workspace/converted.qcow2
+        digest=$(file_hash "$algorithm" "$output")
+    elif str_eq "$transform" 'esd'; then
+        convert_windows_esd "$source" "$workspace"
+        output=$workspace/converted.iso
+        digest=$(file_hash "$algorithm" "$output")
+    fi
+}
+
+# If both versions cannot fit, verify a host rollback before freeing USB space.
+reserve_usb_space() (
+    target=$1 legacy=$2 legacy_checksum=$3 algorithm=$4 image=$5 new_hash=$6 backup=$7
+    partial=$target.part marker_tmp=$backup.owner.new old='' old_size=0
+    assert_media
+    assert_image_destination "$target" || exit 1
+    [ ! -e "$partial" ] && [ ! -L "$partial" ] || exit 1
+    if is_file "$target"; then
+        old=$target
+    elif is_non_empty "$legacy" && matches_hash "$algorithm" "$legacy_checksum" "$legacy"; then
+        old=$legacy
+    fi
+    if is_non_empty "$old"; then old_size=$(stat -c %s -- "$old"); fi
+    free=$(free_bytes "$root")
+    needed=$(($(stat -c %s -- "$image") + 536870912))
+    if lt "$free" "$needed"; then
+        if is_empty "$old" || lt "$((free + old_size))" "$needed"; then
+            error "Insufficient USB space for $target even after replacement."
+            exit 1
+        fi
+        ge "$(free_bytes "$state_dir")" "$((old_size + 536870912))" ||
+            fatal_error "Insufficient host rollback space at $state_dir."
+        old_hash=$(file_hash "$algorithm" "$old")
+        cp -- "$old" "$backup"
+        matches_hash "$algorithm" "$old_hash" "$backup"
+        sync -f "$backup"
+        printf '%s\t%s\t%s\t%s\n' "$old" "$algorithm" "$old_hash" "$new_hash" > "$marker_tmp"
+        mv -T -- "$marker_tmp" "$backup.owner"
+        sync -f "$backup.owner"
+        assert_media
+        rm -- "$old"
+    fi
+)
+
+# Reserve a unique sibling before recording ownership. Print its full path
+# only once the host marker is durable. Both publishing and rollback use it.
+reserve_partial() (
+    target=$1 marker=$2.publish
+    assert_media || return 1
+    staged=$(mktemp -- "${target%/*}/ventoy-XXXXXXXXXXXX.part") || return 1
+    if printf '%s\t%s\n' "$target" "${staged##*/}" > "$marker.new" &&
+       sync -f "$marker.new" && mv -T -- "$marker.new" "$marker" && sync -f "$marker"; then
+        printf '%s\n' "$staged"
+    else
+        if assert_media; then rm -f -- "$staged"; fi
+        return 1
+    fi
+)
+
+# Copy to a temporary sibling, verify the USB bytes and publish by rename.
+publish_image() (
+    target=$1 image=$2 algorithm=$3 new_hash=$4 backup=$5
+    assert_media
+    mkdir -p -- "$(dirname -- "$target")"
+    partial=$(reserve_partial "$target" "$backup")
+    assert_media
+    cat -- "$image" > "$partial"
+    matches_hash "$algorithm" "$new_hash" "$partial"
+    sync -f "$partial"
+    assert_media
+    mv -fT -- "$partial" "$target"
+    sync -f "$target"
+    clear_owned_usb_partial "$target" "$backup"
+)
+
+# Print the additional host scratch allowance for the selected transform.
+conversion_space() {
+    case $1 in
+        qcow2) echo $((14 * 1073741824)) ;;
+        esd) echo $((24 * 1073741824)) ;;
+        *) echo 0 ;;
+    esac
+}
+
+# Own one image transaction, including traps for failed copies and interrupted downloads.
+apply_image() (
+    url=$1 bytes=$2 algorithm=$3 checksum=$4 transform=$5
+    target=$6 legacy=$7 legacy_checksum=$8 backup=$9 local_file=${10} locked_source=${11}
+    resume_owned='' keep_partial=false resume_marker=''
+    marker_tmp=$backup.owner.new publish_tmp=$backup.publish.new
+    staging=$(realpath -e -- "${TMPDIR:-/var/tmp}")
+    str_ne "$(stat -Lc %d -- "$staging")" "$(stat -c %d -- "$root")" ||
+        fatal_error 'Host scratch space must be outside the USB.'
+    conversion_bytes=$(conversion_space "$transform")
+    needed=$((conversion_bytes + 536870912))
+    # Resume files live in state. Charge only the remaining bytes there after
+    # checking ownership, and reserve conversion space on a shared filesystem.
+    if str_ne "${VENTOY_REFRESH_RESUME:-0}" 1 || is_non_empty "$local_file"; then
+        needed=$((needed + bytes))
+    fi
+    if ! ge "$(free_bytes "$staging")" "$needed"; then
+        error "Insufficient scratch space at $staging (need $needed bytes)."
+        exit 1
+    fi
+    umask 077
+    workspace=$(mktemp -d -- "${staging%/}/ventoy-refresh.XXXXXXXX")
+    # Called by the EXIT trap, including on ordinary command failures.
+    # shellcheck disable=SC2317
+    cleanup() {
+        cleanup_status=$?
+        trap - EXIT
+        if ! clear_owned_usb_partial "$target" "$backup"; then
+            printf 'USB copy state retained on host: %s.publish\n' "$backup" >&2
+            cleanup_status=1
+        fi
+        if ! recover_rollback "$target" "$legacy" "$backup"; then
+            printf 'Rollback retained on host: %s and %s.owner\n' "$backup" "$backup" >&2
+            cleanup_status=1
+        fi
+        if is_non_empty "$resume_owned" && is_false "$keep_partial"; then
+            rm -f -- "$resume_owned" "$resume_marker" || cleanup_status=1
+        fi
+        rm -f -- "$marker_tmp" "$publish_tmp" "$workspace/source.part" "$workspace/source.raw" "$workspace/converted.qcow2" &&
+            rm -f -- "$workspace/converted.iso" "$workspace/wim.xml" &&
+            rm -rf -- "$workspace/iso-tree" &&
+            rmdir -- "$workspace" || cleanup_status=1
+        exit "$cleanup_status"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+
+    info "Staging $bytes bytes for $target"
+    stage_source "$workspace" "$backup" "$url" "$bytes" "$algorithm" "$checksum" "$local_file"
+    prepare_output "$source" "$workspace" "$transform" "$algorithm" "$checksum"
+    image=$output new_hash=$digest
+    reserve_usb_space "$target" "$legacy" "$legacy_checksum" "$algorithm" "$image" "$new_hash" "$backup"
+    info "Publishing verified image to $target"
+    publish_image "$target" "$image" "$algorithm" "$new_hash" "$backup"
+    if str_ne "$transform" 'none'; then
+        save_receipt "$target" "$checksum" "$new_hash"
+    elif str_ne "$locked_source" '-'; then
+        save_receipt "$target" "$locked_source" "$new_hash"
+    fi
+    remove_verified_legacy "$target" "$legacy" "$algorithm" "$legacy_checksum"
+    recover_rollback "$target" "$legacy" "$backup"
+)
+
+# Find a matching artifact in the trusted reference tree for exact replay.
+locked_copy() (
+    file=$1 folder=$2
+    [ -n "${VENTOY_LOCK_SOURCE:-}" ] || return 1
+    directory=$VENTOY_LOCK_SOURCE
+    managed=ISO
+    if str_eq "$folder" 'qcow2-files'; then managed=Cluster; fi
+    for candidate in "$directory/$folder/$file" "$directory/$file" \
+        "$directory/$managed/Managed/$file" "$directory/$managed/$file"; do
+        if is_file "$candidate"; then printf '%s\n' "$candidate"; return 0; fi
+    done
+    return 1
+)
+
+# Resolve the reference or local source for a locked destination.
+locked_local_file() (
+    file=$1 provider=$2 selector=$3 folder=iso-files
+    if endswith .qcow2 "$(tolower "$file")"; then folder=qcow2-files; fi
+    if locked_copy "$file" "$folder"; then return 0; fi
+    if str_eq "$provider" 'local'; then
+        if ! startswith / "$selector"; then selector=$script_dir/$selector; fi
+        printf '%s\n' "$selector"
+    elif str_eq "$provider" 'windows11' && [ -n "${VENTOY_WINDOWS11_ISO:-}" ]; then
+        printf '%s\n' "$VENTOY_WINDOWS11_ISO"
+    else
+        return 1
+    fi
+)
+
+# Verify source availability before authorizing destructive initialization.
+preflight_live_sources() (
+    while IFS= read -r row; do
+        IFS="$tab" read -r provider base index selector algorithm transform folder file legacy legacy_checksum approved esd_index windows_source <<EOF
+$row
+EOF
+        case "$provider:$windows_source" in
+            local:*)
+                local_file=$selector
+                if ! startswith / "$local_file"; then local_file=$script_dir/$local_file; fi
+                checksum=$approved
+                ;;
+            windows11:iso)
+                if [ -n "${VENTOY_WINDOWS11_ISO:-}" ]; then
+                    local_file=$VENTOY_WINDOWS11_ISO
+                    entry=$(resolve_image "$provider" "$base" "$index" "$selector" "$algorithm" "$approved") || return 1
+                    read -r checksum _unused_fields <<EOF
+$entry
+EOF
+                elif [ -n "${VENTOY_WINDOWS11_URL:-}" ]; then
+                    if ! official_windows_iso_url "$VENTOY_WINDOWS11_URL"; then
+                        error 'VENTOY_WINDOWS11_URL must be a Microsoft ISO download URL.'
+                        return 1
+                    fi
+                    continue
+                else
+                    error 'Windows 11 direct ISO mode requires VENTOY_WINDOWS11_URL or VENTOY_WINDOWS11_ISO.'
+                    return 1
+                fi
+                ;;
+            windows11:esd)
+                if [ -n "${VENTOY_WINDOWS11_URL:-}${VENTOY_WINDOWS11_ISO:-}" ]; then
+                    error 'Choose either the ESD source or the original Windows ISO source.'
+                    return 1
+                fi
+                continue
+                ;;
+            *) continue ;;
+        esac
+        if ! { resolved=$(realpath -e -- "$local_file") && matches_hash "$algorithm" "$checksum" "$resolved"; }; then
+            error "Local image is missing or failed checksum verification: $local_file"
+            return 1
+        fi
+    done <<EOF
+$1
+EOF
+)
+
+# Confirm the locked set can be reconstructed before erasing the target.
+preflight_locked_init() (
+    media_rows=$1
+    while IFS="$tab" read -r provider base index selector sha transform folder file legacy legacy_checksum approved esd_index windows_source; do
+        entry=$(printf '%s\n' "$lock" | jq -r --arg file "$file" '.images[] | select(.file == $file) | [.bytes,.url,.converted,.checksum] | @tsv')
+        IFS="$tab" read -r bytes url converted checksum <<EOF
+$entry
+EOF
+        if is_true "$converted"; then provider='-'; fi
+        if source=$(locked_local_file "$file" "$provider" "$selector"); then
+            if ! { resolved=$(realpath -e -- "$source") &&
+                   is_file "$resolved" && str_eq "$(stat -c %s -- "$resolved")" "$bytes" &&
+                   matches_hash "$sha" "$checksum" "$resolved"; }; then
+                error "Required locked copy is missing or failed size/checksum verification: $source"
+                return 1
+            fi
+        elif str_eq "$url" '-'; then
+            error "A reference or exact host copy is required before initializing: $file"
+            return 1
+        fi
+    done <<EOF
+$media_rows
+EOF
+)
+
+# Append a checked artifact and its source identity to the pending host lock.
+stage_lock_entry() (
+    file=$1 version=$2 algorithm=$3 source_hash=$4 artifact_hash=$5 image_path=$6 url=$7 transform=$8
+    converted=false
+    assert_media
+    bytes=$(stat -c %s -- "$image_path")
+    matches_pattern "$bytes" '^[1-9][0-9]{0,11}$' || return 1
+    if str_ne "$transform" 'none'; then converted=true; fi
+    jq -cn --arg file "$file" --arg release "$version" --argjson sha "$algorithm" \
+        --arg source "$source_hash" --arg checksum "$artifact_hash" --argjson bytes "$bytes" \
+        --arg url "$url" --argjson converted "$converted" \
+        '{file:$file,release:$release,sha:$sha,"source-checksum":$source,checksum:$checksum,
+          bytes:$bytes,url:$url,converted:$converted}' >> "$lock_rows"
+)
+
+# Validate schema, fingerprint, ordered destinations and approved digests before replay.
+read_lock() (
+    { is_file "$lockfile" && [ ! -L "$lockfile" ] && le "$(stat -c %s -- "$lockfile")" 1048576; } ||
+        { error "No usable lockfile at $lockfile"; return 1; }
+    decoded=$(jq -ces --arg fingerprint "$manifest_fingerprint" '
+        def digest: type == "string" and test("^[0-9a-f]+$");
+        def entry:
+            (.sha | IN(256,512)) and
+            (.file | type == "string") and
+            (.release | type == "string" and length > 0 and (test("[[:space:][:cntrl:]]") | not)) and
+            (.bytes | type == "number" and . >= 1 and . <= 999999999999 and floor == .) and
+            (.checksum|digest) and (."source-checksum"|digest) and
+            ((.checksum|length) == (.sha/4)) and ((."source-checksum"|length) == (.sha/4)) and
+            (.converted | type == "boolean") and
+            (if .converted then .url == "-" else .checksum == ."source-checksum" end) and
+            (.url == "-" or (.url | type == "string" and test("^https://[^[:space:][:cntrl:]]+$")));
+        select(length == 1) | .[0] |
+        select(.version == 1 and ."manifest-sha256" == $fingerprint and
+               (.images|type == "array") and all(.images[]; entry))
+    ' "$lockfile") || { error 'Invalid lockfile or its manifest has changed. Create a new lock from the reference stick.'; return 1; }
+    if ! printf '%s\n%s\n' "$config" "$decoded" | jq -es '
+        .[0].images as $manifest | .[1].images as $locked |
+        [ $manifest[] |
+          [.file,.sha,(.transform != "none" or (.provider == "windows11" and .download == "esd"))] ] ==
+        [ $locked[] | [.file,.sha,.converted] ]
+        and all(
+            $manifest[] | select(.provider | IN("local","pinned","server-eval"));
+            .file as $file | .approved_sha256 as $checksum |
+            any($locked[]; .file == $file and ."source-checksum" == $checksum)
+        )
+    ' >/dev/null; then
+        error 'Lockfile destinations, conversions, or approved checksums differ from the manifest.'
+        return 1
+    fi
+    printf '%s\n' "$decoded"
+)
+
+# Require a private state directory owned by the invoking user.
+private_state() {
+    is_dir "$state_dir" && [ ! -L "$state_dir" ] &&
+       str_eq "$(stat -c '%u:%a' -- "$state_dir")" "$uid:700" &&
+       str_ne "$(stat -c %d -- "$state_dir")" "$(stat -c %d -- "$root")"
+}
+
+# Reject links or unsafe ownership and permissions on a conversion receipt.
+trusted_receipt() {
+    is_file "$1" && [ ! -L "$1" ] && str_eq "$(stat -c '%u:%a' -- "$1")" "$uid:600"
+}
+
+# Atomically bind the source digest to the installed output in host state.
+save_receipt() (
+    destination=$1 source_hash=$2 artifact_hash=$3
+    private_state || exit 1
+    receipt=$(image_backup_path "$destination").receipt
+    if trusted_receipt "$receipt" && str_eq "$(cat -- "$receipt")" "$source_hash $artifact_hash"; then return 0; fi
+    tmp=$(mktemp -- "$state_dir/.receipt.XXXXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    printf '%s %s\n' "$source_hash" "$artifact_hash" > "$tmp"
+    mv -fT -- "$tmp" "$receipt"
+    sync -f "$receipt"
+)
+
+# Print the expected output hash only for a trusted matching source receipt.
+converted_hash() (
+    target=$1 algorithm=$2 checksum=$3
+    private_state || return 1
+    receipt=$(image_backup_path "$target").receipt || return 1
+    trusted_receipt "$receipt" &&
+        read -r recorded artifact_hash < "$receipt" &&
+        str_eq "$recorded" "$checksum" &&
+        matches_hash "$algorithm" "$artifact_hash" "$target" || return 1
+    printf '%s\n' "$artifact_hash"
+)
+
+# Resolve one manifest row, compare the target and dispatch check, lock or apply.
+refresh_image() {
+    provider=$1 base=$2 index=$3 selector=$4 algorithm=$5 transform=$6
+    target=$7 legacy=$8 legacy_checksum=$9
+    approved=${10} esd_index=${11} windows_source=${12}
+    backup='' local_file=''
+    lock_source='-'
+    if str_eq "$provider" 'windows11' && str_eq "$windows_source" 'esd'; then
+        str_ne "$esd_index" '-' || { error 'No Microsoft ESD metadata endpoint configured.'; return 1; }
+        { is_true "$locked" || [ -z "${VENTOY_WINDOWS11_URL:-}${VENTOY_WINDOWS11_ISO:-}" ]; } ||
+            { error 'Choose either the ESD source or the original Windows ISO source.'; return 1; }
+        provider=windows-esd
+        index=$esd_index
+        transform=esd
+    fi
+    info "Checking $target ($provider)"
+    if str_eq "$mode" '--apply'; then backup=$(image_backup_path "$target"); fi
+    if is_true "$locked"; then
+        entry=$(printf '%s\n' "$lock" | jq -r --arg file "${target##*/}" '.images[] | select(.file == $file) |
+            [.checksum,.release,.url,.bytes,."source-checksum",.converted] | @tsv')
+        IFS="$tab" read -r checksum name url bytes lock_source locked_converted <<EOF
+$entry
+EOF
+        if is_false "$locked_converted"; then lock_source='-'; fi
+        transform=none
+        if local_file=$(locked_local_file "${target##*/}" "$provider" "$selector"); then
+            url=local-artifact
+        fi
+    else
+        entry=$(resolve_image "$provider" "$base" "$index" "$selector" "$algorithm" "$approved") ||
+            { error "Could not resolve a verified release from $index"; return 1; }
+        read -r checksum name url bytes <<EOF
+$entry
+EOF
+    fi
+    assert_media
+    checkhash=''
+    if str_ne "$transform" 'none'; then
+        if ! checkhash=$(converted_hash "$target" "$algorithm" "$checksum"); then
+            if is_file "$target"; then
+                warn "No matching host conversion receipt for $target. Use --apply --locked with a trusted lock or rebuild with --apply."
+            fi
+            checkhash=""
+        fi
+    elif matches_hash "$algorithm" "$checksum" "$target"; then
+        checkhash=$checksum
+    fi
+    if is_non_empty "$checkhash"; then
+        if str_eq "$mode" '--write-lock'; then
+            lock_url='-'
+            if str_eq "$transform" none && str_ne "$provider" windows11 && startswith https:// "$url"; then lock_url=$url; fi
+            stage_lock_entry "${target##*/}" "$name" "$algorithm" "$checksum" "$checkhash" "$target" "$lock_url" "$transform"
+            return
+        fi
+        if str_eq "$mode" '--apply'; then
+            if str_ne "$transform" 'none'; then
+                save_receipt "$target" "$checksum" "$checkhash"
+            elif str_ne "$lock_source" '-'; then
+                save_receipt "$target" "$lock_source" "$checkhash"
+            fi
+            if str_ne "$lock_source" '-'; then
+                retire_completed_download "$backup" "$algorithm" "$lock_source"
+            else
+                retire_completed_download "$backup" "$algorithm" "$checksum"
+            fi
+        fi
+        printf 'Current: %s (%s)\n' "$target" "$name"
+        if str_eq "$mode" '--apply'; then remove_verified_legacy "$target" "$legacy" "$algorithm" "$legacy_checksum"; fi
+        return
+    fi
+    if str_eq "$mode" '--write-lock'; then
+        error "Cannot lock $target. Apply the manifest to the reference stick first."
+        return 1
+    fi
+    # One read suffices when the legacy approval and artifact digest agree.
+    if str_eq "$transform" 'none' && [ ! -e "$target" ] && is_file "$legacy" &&
+       str_eq "$legacy_checksum" "$checksum" && matches_hash "$algorithm" "$checksum" "$legacy"; then
+        printf 'Adopt matching local copy: %s -> %s\n' "$legacy" "$target"
+        if str_eq "$mode" '--apply'; then
+            assert_media
+            mkdir -p -- "$(dirname -- "$target")"
+            mv -nT -- "$legacy" "$target"
+            sync -f "$target"
+            if str_ne "$lock_source" '-'; then save_receipt "$target" "$lock_source" "$checksum"; fi
+        fi
+        return
+    fi
+    if str_eq "$url" '-' && is_true "$locked"; then
+        error "Locked asset needed for $target. Set VENTOY_LOCK_SOURCE to a reference stick or exact host copy."
+        return 1
+    fi
+    if str_eq "$url" '-'; then
+        printf 'Available: %s -> %s (needs VENTOY_WINDOWS11_URL or VENTOY_WINDOWS11_ISO)\n' "$name" "$target"
+        str_eq "$mode" '--check'
+        return
+    fi
+    printf 'Available: %s -> %s\n' "$name" "$target"
+    str_eq "$mode" '--apply' || return 0
+
+    for pending in "$state_dir"/*.rollback "$state_dir"/*.rollback.publish "$state_dir"/*.download.part "$state_dir"/*.download.part.owner; do
+        { [ -e "$pending" ] || [ -L "$pending" ]; } || continue
+        case "$pending" in
+            "$backup.download.part"|"$backup.download.part.owner")
+                if str_ne "${VENTOY_REFRESH_RESUME:-0}" 1; then
+                    error "Download state exists at $pending. Review it or enable resume."
+                    return 1
+                fi
+                ;;
+            *)
+                printf 'Deferring %s while host state exists at %s\n' "$name" "$pending" >&2
+                media_deferred=true
+                return 0
+                ;;
+        esac
+    done
+
+    # The same managed path is replaced only after the new file passes verification.
+    for partial in "$root"/*.part "$root"/iso-files/*.part "$root"/qcow2-files/*.part \
+        "$root"/ISO/Managed/*.part "$root"/Cluster/Managed/*.part; do
+        if ! endswith .source.part "$partial" && [ -e "$partial" ]; then
+            printf 'Existing managed partial: %s (%s bytes)\n' "$partial" "$(stat -c %s -- "$partial")" >&2
+            return 1
+        fi
+    done
+    if is_empty "$local_file"; then
+        if str_eq "$url" 'local-win11'; then
+            local_file=$VENTOY_WINDOWS11_ISO
+        elif str_eq "$url" 'local-artifact'; then
+            local_file=$selector
+            if ! startswith / "$local_file"; then local_file=$script_dir/$local_file; fi
+        fi
+    fi
+    if is_non_empty "$local_file"; then
+        local_file=$(realpath -e -- "$local_file") || return 1
+        is_file "$local_file" || { error "Local image missing: $local_file"; return 1; }
+        if is_false "$locked"; then bytes=$(stat -c %s -- "$local_file"); fi
+    elif str_eq "$bytes" 0; then
+        headers=$(fetch --head --max-time 90 "$url") || return 1
+        bytes=$(printf '%s\n' "$headers" | awk '
+            /^HTTP\// { size="" }
+            tolower($1)=="content-length:" { sub(/\r$/, "", $2); size=$2 }
+            END { print size }
+        ')
+    fi
+    matches_pattern "$bytes" '^[1-9][0-9]{0,11}$' || { error "Unknown image size for $name."; return 1; }
+    apply_image "$url" "$bytes" "$algorithm" "$checksum" "$transform" "$target" "$legacy" "$legacy_checksum" "$backup" "$local_file" "$lock_source"
+    printf 'Updated: %s (%s)\n' "$target" "$name"
+}
+
+# Emit validated source rows. Both hosts use the same presets and YAML rules.
+read_manifest() {
+    python3 -I "$parser" "$manifest" --fingerprint
+}
+
+# Serialize validated JSON into nonempty tab-separated fields for the shell reader.
+manifest_rows() {
+    printf '%s\n' "$1" | jq -r '
+    .images[] |
+        [.provider,.base,.index,.selector,.sha,.transform,.folder,.file,
+         (.legacy.file // "-"),(.legacy.sha // "-"),(.approved_sha256 // "-"),(.esd_index // "-"),(.download // "-")] | join("\t")
+'
+}
+
+# Report every missing executable and return failure if any are absent.
+check_tools() (
+    failed=0
+    for tool; do
+        if ! command_exists "$tool"; then
+            printf 'Missing command: %s\n' "$tool" >&2
+            failed=1
+        fi
+    done
+    return "$failed"
+)
+
+# Print the nearest existing ancestor for a prospective scratch or state path.
+existing_directory() (
+    candidate=$(realpath -m -- "$1") || return 1
+    while [ ! -e "$candidate" ]; do candidate=$(dirname -- "$candidate"); done
+    printf '%s\n' "$candidate"
+)
+
+# Compare available bytes with the requested minimum without allocating files.
+doctor_space() (
+    directory=$1 minimum=$2
+    { is_dir "$directory" && [ -w "$directory" ] && [ -x "$directory" ]; } ||
+        { error "Directory unavailable or unwritable: $directory"; return 1; }
+    available=$(free_bytes "$directory") || return 1
+    printf '%s has %s bytes free (minimum %s)\n' "$directory" "$available" "$minimum"
+    if ! matches_pattern "$available" '^[0-9]+$' || lt "$available" "$minimum"; then
+        error "Insufficient free space at $directory."
+        return 1
+    fi
+)
+
+# Check live source tools and inputs. Update the caller's scratch estimates
+# (extra and largest) in the doctor subshell. Locked copies skip conversion.
+live_requirements() {
+    media_rows=$1
+    shift
+    if printf '%s\n' "$config" | jq -e 'any(.images[]; .transform == "qcow2")' >/dev/null; then
+        set -- "$@" zstd qemu-img
+        extra=$(conversion_space qcow2)
+    fi
+    if printf '%s\n' "$config" | jq -e 'any(.images[]; .download == "esd")' >/dev/null; then
+        set -- "$@" bsdtar openssl wimlib-imagex xorriso
+        extra=$(conversion_space esd)
+    fi
+    check_tools "$@" || failed=1
+    while IFS= read -r local_path; do
+        is_non_empty "$local_path" || continue
+        if ! startswith / "$local_path"; then local_path=$script_dir/$local_path; fi
+        size=$(stat -Lc %s -- "$local_path") || { failed=1; continue; }
+        if gt "$size" "$largest"; then largest=$size; fi
+    done <<EOF
+$(printf '%s\n' "$config" | jq -r '.images[] | select(.provider=="local") | .selector')
+EOF
+    preflight_live_sources "$media_rows" || failed=1
+    eq "$failed" 0
+}
+
+# Check host tools, local inputs, recovery state and optionally the mounted partition.
+doctor() (
+    media_rows=$1
+    failed=0 extra=0 largest=0
+    set -- curl findmnt flock sha256sum sha512sum df stat sync mktemp awk sed grep sort cmp
+    if is_true "$locked"; then
+        check_tools "$@" || failed=1
+        preflight_locked_init "$media_rows" || failed=1
+        largest=$(printf '%s\n' "$lock" | jq -er '[.images[].bytes] | max') || return 1
+    else
+        live_requirements "$media_rows" "$@" || failed=1
+    fi
+    if [ ! -w '/run/lock' ]; then error "Cannot create refresh locks in /run/lock."; failed=1; fi
+    scratch=${TMPDIR:-/var/tmp}
+    doctor_space "$scratch" "$((536870912 + largest + extra))" || failed=1
+    state_parent=${VENTOY_REFRESH_STATE_DIR:-/var/lib/ventoy-refresh}
+    if is_non_empty "$partition"; then
+        assert_media || return 1
+        state_dir=$state_parent/$partition
+        doctor_space "$root" 536870912 || failed=1
+        if { [ -e "$state_dir" ] || [ -L "$state_dir" ]; }; then
+            private_state || { error "Insecure state directory: $state_dir"; failed=1; }
+            state_parent=$state_dir
+        fi
+        require_no_boot_recovery || failed=1
+        check_recovery_state || failed=1
+    fi
+    state_parent=$(existing_directory "$state_parent")
+    doctor_space "$state_parent" 536870912 || failed=1
+    if is_non_empty "$partition"; then
+        for host_dir in "$scratch" "$state_parent" "$script_dir"; do
+            if str_eq "$(stat -Lc %d -- "$host_dir")" "$(stat -Lc %d -- "$root")"; then
+                error "Expected host storage outside the USB: $host_dir"
+                failed=1
+            fi
+        done
+    fi
+    eq "$failed" 0 || return 1
+    echo 'Media preflight passed. Remote sizes and rollback space are checked during refresh.'
+)
+
+# Preserve root layout even when the final flat image is temporarily in rollback.
+has_flat_media() (
+    if [ -n "$(find "$root" -maxdepth 1 -type f \( -iname '*.iso' -o -iname '*.img' -o -iname '*.qcow2' \
+            -o -iname '*.iso.part' -o -iname '*.img.part' -o -iname '*.qcow2.part' \) -print -quit)" ]; then
+        return 0
+    fi
+    # The last flat image can be absent while its host rollback is pending.
+    for marker in "$1"/*.rollback.owner "$1"/*.rollback.publish; do
+        { is_file "$marker" && [ ! -L "$marker" ]; } || continue
+        if IFS="$tab" read -r original _unused_fields < "$marker" && str_eq "${original%/*}" "$root"; then
+            return 0
+        fi
+    done
+    return 1
+)
+
+# Walk normalized rows in recovery or refresh order and collect deferred work.
+visit_media() {
+    phase=$1 media_rows=$2
+    while IFS= read -r row; do
+        IFS="$tab" read -r provider base index selector sha transform folder file legacy legacy_checksum approved esd_index windows_source <<EOF
+$row
+EOF
+        target_dir=$iso_dir
+        legacy_dir=$iso_legacy_dir
+        if str_eq "$folder" 'disk'; then
+            target_dir=$cloud_dir
+            legacy_dir=$cloud_legacy_dir
+        fi
+        target=$target_dir/$file
+        legacy_path=''
+        if str_ne "$legacy" '-'; then legacy_path=$legacy_dir/$legacy; fi
+        if str_eq "$phase" 'recover'; then
+            backup=$(image_backup_path "$target")
+            recover_rollback "$target" "$legacy_path" "$backup" ||
+                { error "Resolve the previous rollback at $backup before trying again."; return 1; }
+            clear_owned_usb_partial "$target" "$backup" ||
+                { error "Resolve the interrupted USB copy at $backup.publish before trying again."; return 1; }
+        else
+            if str_eq "$mode" '--apply'; then assert_image_destination "$target"; fi
+            media_deferred=false
+            refresh_image "$provider" "$base" "$index" "$selector" "$sha" "$transform" \
+                "$target" "$legacy_path" "$legacy_checksum" "$approved" "$esd_index" "$windows_source"
+            if is_true "$media_deferred"; then deferred_rows="$deferred_rows$row$newline"; fi
+        fi
+    done <<EOF
+$media_rows
+EOF
+}
+
+# Validate trusted inputs and determine the preferred layout before any disk changes.
+load_config() {
+    if str_ne "$mode" '--check-ventoy' && str_ne "$mode" '--update-ventoy'; then
+        for dependency in python3 jq sha256sum; do
+            command_exists "$dependency" || fatal_command_not_found "$dependency"
+        done
+        { is_file "$parser" && [ ! -L "$parser" ]; } || fatal_error "Missing or linked manifest parser: $parser"
+        if [ "$uid" -eq 0 ] && root_owned "$script_path" && ! root_owned "$parser"; then
+            fatal_error "Unsafe ownership or permissions on $parser"
+        fi
+        info "Reading $manifest"
+        config=$(read_manifest)
+        rows=$(manifest_rows "$config")
+        manifest_fingerprint=$(printf '%s\n' "$config" | jq -er '."manifest-sha256"')
+        # With --init the empty mountpoint still belongs to the host filesystem.
+        if { str_ne "$mode" '--init' && { is_true "$locked" || str_eq "$mode" '--write-lock'; }; }; then
+            str_ne "$(stat -Lc %d -- "$script_dir")" "$(stat -Lc %d -- "$root")" ||
+                fatal_error "Use a trusted host directory for the lockfile."
+        fi
+        if is_true "$locked"; then lock=$(read_lock); fi
+        layout_mode=$(printf '%s\n' "$config" | jq -r 'if any(.images[]; .file | ascii_downcase | endswith(".iso") | not) then "split" else "flat" end')
+    fi
+}
+
+# Serialize writers by partition and keep rollback state off removable storage.
+prepare_state() {
+    if str_ne "$mode" '--check'; then
+        exec 9>>"/run/lock/ventoy-refresh-$partition.lock"
+        flock -n 9 || fatal_error 'Another refresh is running.'
+    fi
+    state_dir=${VENTOY_REFRESH_STATE_DIR:-/var/lib/ventoy-refresh}/$partition
+    if { str_eq "$mode" '--apply' || str_eq "$mode" '--update-ventoy'; }; then
+        state_parent=$(existing_directory "$(dirname -- "$state_dir")")
+        str_ne "$(stat -Lc %d -- "$state_parent")" "$(stat -Lc %d -- "$root")" ||
+            fatal_error "Host state must be outside the USB."
+        if [ ! -e "$state_dir" ] && [ ! -L "$state_dir" ]; then
+            (umask 077; mkdir -p -- "$state_dir")
+        fi
+        private_state || fatal_error "Expected private host state at $state_dir (owner $uid, mode 700)."
+    fi
+}
+
+# Set destination and legacy directories once for both recovery and refresh passes.
+select_layout() {
+    iso_dir=$root
+    iso_legacy_dir=$root
+    cloud_dir=$root
+    cloud_legacy_dir=$root
+    if { is_dir "$root/iso-files" || is_dir "$root/qcow2-files"; }; then
+        iso_dir=$root/iso-files
+        iso_legacy_dir=$iso_dir
+        cloud_dir=$root/qcow2-files
+        cloud_legacy_dir=$cloud_dir
+    elif { is_dir "$root/ISO" || is_dir "$root/Cluster"; }; then
+        iso_dir=$root/ISO/Managed
+        iso_legacy_dir=$root/ISO
+        cloud_dir=$root/Cluster/Managed
+        cloud_legacy_dir=$root/Cluster
+    elif str_eq "$layout_mode" 'split' && ! has_flat_media "$state_dir"; then
+        iso_dir=$root/iso-files
+        iso_legacy_dir=$iso_dir
+        cloud_dir=$root/qcow2-files
+        cloud_legacy_dir=$cloud_dir
+    fi
+}
+
+# Finish recovery before comparing sources. Publish a lock only after all rows pass.
+maintain_images() {
+    if str_eq "$mode" '--write-lock'; then
+        [ ! -L "$lockfile" ] || fatal_error "Refusing to replace lockfile symlink at $lockfile."
+        lock_rows=$(mktemp -- "$script_dir/.ventoy-lock-rows.XXXXXXXX")
+        lock_stage=''
+        trap 'rm -f -- "$lock_rows" "${lock_stage:-}"' EXIT
+    fi
+    if str_eq "$mode" '--apply'; then visit_media recover "$rows"; fi
+    deferred_rows=''
+    visit_media refresh "$rows"
+    if is_non_empty "$deferred_rows"; then
+        retry_rows=${deferred_rows%"$newline"}
+        deferred_rows=''
+        visit_media refresh "$retry_rows"
+    fi
+
+    if str_eq "$mode" '--write-lock'; then
+        lock_stage=$(mktemp -- "$script_dir/.ventoy-lock.XXXXXXXX")
+        jq -s --arg fingerprint "$manifest_fingerprint" \
+            '{version:1,"manifest-sha256":$fingerprint,images:.}' "$lock_rows" > "$lock_stage"
+        mv -fT -- "$lock_stage" "$lockfile"
+        printf 'Wrote %s\n' "$lockfile"
+    fi
+    if str_eq "$mode" '--apply'; then
+        check_recovery_state
+        if is_non_empty "$deferred_rows"; then
+            fatal_error 'Some images were deferred. Run the refresh again after resolving host state.'
+        fi
+        if is_non_empty "$bootloader"; then update_ventoy --update-ventoy; fi
+    fi
+}
+
+# Execute a single command after loading all helpers and registering the CLI.
+main() {
+    parse_cli ${1+"$@"}
+    info "Selected $mode"
+    load_config
+    if str_eq "$mode" '--doctor'; then doctor "$rows"; exit_success 'Preflight passed.'; fi
+    if str_eq "$mode" '--validate'; then
+        printf 'Valid manifest: %s (%s images)\n' "$manifest" "$(printf '%s\n' "$config" | jq -r '.images | length')"
+        exit_success 'Manifest validated.'
+    fi
+    if str_eq "$mode" '--init'; then
+        if ! is_true "$erase"; then
+            initialize_ventoy "$device"
+            exit_success 'Preview complete.'
+        fi
+        # Run all deterministic checks before passing an erase to Ventoy.
+        doctor "$rows" >&2
+        partition=$(initialize_ventoy "$device")
+        mode=--apply
+    fi
+    assert_media
+    if str_eq "$mode" '--install-cron'; then
+        install_cron
+        exit_success 'Cron configuration verified.'
+    fi
+    prepare_state
+    if { str_eq "$mode" '--check-ventoy' || str_eq "$mode" '--update-ventoy'; }; then
+        update_ventoy "$mode"
+        exit_success 'Ventoy maintenance complete.'
+    fi
+    if is_non_empty "$bootloader"; then require_no_boot_recovery; fi
+    select_layout
+    maintain_images
+    exit_success "Finished $mode for $partition."
+}
+
+main ${1+"$@"}

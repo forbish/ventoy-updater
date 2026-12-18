@@ -1,0 +1,29 @@
+name: Windows CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the manifest dependency
+        shell: pwsh
+        run: |
+          python -m pip install --only-binary=:all: PyYAML==6.0.3
+      - name: Check the public example and offline transactions
+        shell: pwsh
+        run: |
+          Copy-Item ventoy-manifest.yaml.example ventoy-manifest.yaml
+          ./ventoy-updater.ps1 Validate
+          ./tests/windows.ps1

@@ -1,0 +1,823 @@
+#!/bin/sh
+
+# --- Sourcing Guard -------------------------------------------------------
+
+# Prevent re-initialization if already sourced
+if [ "${_sh_helpers_idempotency_check:-}" = "1" ] && command -v _sh_helpers_is_sourced >/dev/null 2>&1; then
+    # shellcheck disable=SC2317 # return 0 is reachable when sourced, || true handles direct execution
+    return 0 2> /dev/null || true
+fi
+_sh_helpers_idempotency_check=1
+
+# Native zsh changes $0 inside functions and while sourcing a file.
+# Capture execution mode at file scope before either can obscure the caller.
+_shh_direct=false
+case "${ZSH_EVAL_CONTEXT:-}" in
+    *:file) ;;
+    *) [ "${0##*/}" != sh-helpers ] || _shh_direct=true ;;
+esac
+_sh_helpers_is_sourced() { [ "$_shh_direct" = false ]; }
+
+# --- Metadata -------------------------------------------------------------
+
+if ! _sh_helpers_is_sourced; then
+    # Set -e only when executed directly (not sourced)
+    set -e
+    tool_name="forbish/sh-helpers"
+    tool_version="1.0.1"
+fi
+
+# Reserve _shh_ for scratch variables even in subshells. They inherit
+# readonly names from the caller, so an assignment to e.g. count can fail.
+
+# --- Metadata helpers -----------------------------------------------------
+
+script_name() {
+    # Scripts can set tool_name after sourcing, so resolve it on each call.
+    if is_non_empty "${tool_name:-}"; then
+        printf '%s' "$tool_name"
+    else
+        # Native zsh changes $0 to the function name inside this function.
+        _shh_script_path=$0
+        if [ -n "${ZSH_VERSION:-}" ]; then
+            _shh_script_path=${ZSH_ARGZERO:-$0}
+        fi
+        printf 'forbish/%s' "${_shh_script_path##*/}"
+    fi
+}
+
+# --- Logging helpers ------------------------------------------------------
+
+log() { printf '%s %s [%s] %s\n' "$1" "$(date +'%Y-%m-%d %T %Z')" "$(script_name)" "$2" >&2; }
+info() { (is_true "${verbose:-false}" 2> /dev/null) && log INFO "$1" || return 0; }
+debug() { (is_true "${debug:-false}" 2> /dev/null) && log DEBUG "$1" || return 0; }
+warn() { log WARNING "$1"; }
+error() { log ERROR "$1"; }
+
+# Generic exit with optional verbose logging
+exit_with_status() {
+    _shh_exit_code=$1
+    _shh_exit_message=${2:-}
+    _shh_exit_level=$3
+    if is_true "${verbose:-false}" && is_non_empty "$_shh_exit_message"; then
+        log "$_shh_exit_level" "$_shh_exit_message"
+    fi
+    exit "$_shh_exit_code"
+}
+
+exit_healthy() { exit_with_status 0 "${1:-}" HEALTHY; }
+exit_unhealthy() { exit_with_status 1 "${1:-}" UNHEALTHY; }
+exit_success() { exit_with_status 0 "${1:-}" SUCCESS; }
+exit_fail() { exit_with_status 1 "${1:-}" FAILED; }
+
+# Generic fatal error handler
+fatal() {
+    error "$2"
+    exit "$1"
+}
+
+fatal_command_not_found() { fatal 127 "Command not found: $1"; }
+fatal_arg() { fatal 2 "$1"; }
+fatal_error() { fatal 1 "$1"; }
+unknown_option() { fatal_arg "Unknown option: '$1', run the script with --help / -h for information on usage"; }
+require_arg() {
+    if is_empty "$1"; then
+        fatal_arg "$2 is not set, and no $3 parameter was provided. Run the script with --help / -h for information on usage"
+    fi
+    return 0
+}
+
+# Print formatted output and exit successfully
+exit_with_message() {
+    printf "%s\n" "$@"
+    exit 0
+}
+
+version() { exit_with_message "$(script_name) v${tool_version:-unknown}"; }
+help() { exit_with_message "" "${help_doc:-No help available for $(script_name)}" ""; }
+
+# --- Comparisons & Validation ----------------------------------------------
+
+# Checks if $1 is an integer (optionally in a range)
+is_int() {
+    case "${1:-}" in '' | *[!0-9]*) return 1 ;; esac
+    # Reject values outside this shell's numeric range before comparing bounds.
+    _shh_digits=${1#"${1%%[!0]*}"}
+    [ "$(printf '%d' "${_shh_digits:-0}" 2>/dev/null)" = "${_shh_digits:-0}" ] || return 1
+    eq "$1" "$1" || return 1
+    case $# in
+        1) return 0 ;;
+        3) ge "$1" "$2" && le "$1" "$3" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Numeric comparison functions with error suppression
+eq() { [ "$1" -eq "$2" ] 2> /dev/null; }
+ne() { [ "$1" -ne "$2" ] 2> /dev/null; }
+gt() { [ "$1" -gt "$2" ] 2> /dev/null; }
+lt() { [ "$1" -lt "$2" ] 2> /dev/null; }
+ge() { [ "$1" -ge "$2" ] 2> /dev/null; }
+le() { [ "$1" -le "$2" ] 2> /dev/null; }
+
+# string equals
+str_eq() { [ "$1" = "$2" ]; }
+str_ne() { [ "$1" != "$2" ]; }
+
+# Unknown and empty values satisfy neither predicate.
+is_true() {
+    case "${1:-}" in
+        1 | [Tt][Rr][Uu][Ee] | [Yy][Ee][Ss] | [Oo][Nn]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+is_false() {
+    case "${1:-}" in
+        0 | [Ff][Aa][Ll][Ss][Ee] | [Nn][Oo] | [Oo][Ff][Ff]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# string emptiness checks
+is_empty() { [ -z "$1" ]; }
+is_non_empty() { [ -n "$1" ]; }
+
+is_pattern() { printf '%s\n' "$1" | grep -E -e "$2" > /dev/null 2>&1 || return 1; }
+
+# Return common character sets for validation
+charset() {
+    case "$1" in
+        alnum) printf '%s' 'A-Za-z0-9' ;;
+        hex) printf '%s' '0-9a-f' ;;
+        base64) printf '%s' 'A-Za-z0-9+/' ;;
+        ascii) printf '%s' '!-~' ;;
+        env-var) printf '%s' 'A-Za-z0-9_' ;;
+        password-safe) printf '%s' 'A-Za-z0-9@#%^_+=-' ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+# --- String Operations ----------------------------------------------------
+
+# Split delimited string into space-separated values
+split_string() {
+    [ -n "$1" ] || fatal_arg "split_string: empty delimiter"
+    _shh_split=$(split_and_join "$2" "$1" ' ') || return 1
+    setvar "$3" "$_shh_split"
+}
+
+trim() (
+    _shh_trimmed="${1#"${1%%[![:space:]]*}"}"
+    printf '%s' "${_shh_trimmed%"${_shh_trimmed##*[![:space:]]}"}"
+)
+
+tolower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+toupper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
+string_match() (
+    # Native zsh needs pattern expansion here only. The subshell restores options.
+    if [ -n "${ZSH_VERSION:-}" ] && command -v setopt >/dev/null 2>&1; then
+        setopt globsubst
+    fi
+    # shellcheck disable=SC2254 # intentional glob pattern matching
+    case "$2" in $1) return 0 ;; *) return 1 ;; esac
+)
+startswith() { case "$2" in "$1"*) return 0 ;; *) return 1 ;; esac; }
+endswith() { case "$2" in *"$1") return 0 ;; *) return 1 ;; esac; }
+contains() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac }
+# Rule fields are single-line strings. Feed sed a terminated text line.
+_shh_transform() {
+    _shh_transformed=$(printf '%s\n' "$1" | sed "$2") || return 1
+    printf '%s' "$_shh_transformed"
+}
+encode() { _shh_transform "$1" 's/%/%25/g; s/|/%7C/g; s/ /%20/g; s/;/%3B/g; s/=/%3D/g; s/,/%2C/g'; }
+decode() { _shh_transform "$1" 's/%20/ /g; s/%3B/;/g; s/%3D/=/g; s/%2C/,/g; s/%7C/|/g; s/%25/%/g'; }
+
+# Return length of string
+len() { printf '%s' "$1" | wc -c | tr -d ' '; }
+
+# --- List Operations ------------------------------------------------------
+
+# Check if item exists in space-separated list
+is_in() {
+    case " $2 " in
+
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Find first common value between two lists
+first_in() (
+    _shh_preferred="$1" _shh_available="$2" _shh_remaining="$_shh_preferred"
+    while is_non_empty "$_shh_remaining"; do
+        _shh_item="${_shh_remaining%% *}"
+        case " $_shh_available " in *" $_shh_item "*) printf '%s' "$_shh_item" && return 0 ;; esac
+        str_eq "$_shh_item" "$_shh_remaining" && break
+        _shh_remaining="${_shh_remaining#* }"
+    done
+    return 1
+)
+
+# Return first non-empty value from arguments
+default() (
+    for _shh_arg; do
+        case "$_shh_arg" in
+            ?*)
+                printf '%s' "$_shh_arg"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+)
+
+# Count elements in space-separated list
+list_count() (
+    _shh_list=$1
+    _shh_count=0
+    while [ -n "$_shh_list" ]; do
+        case "$_shh_list" in
+            ' '*) _shh_list=${_shh_list# } ;;
+            *)
+                _shh_count=$((_shh_count + 1))
+                case "$_shh_list" in
+                    *' '*) _shh_list=${_shh_list#* } ;;
+                    *) break ;;
+                esac
+                ;;
+        esac
+    done
+    printf '%s' "$_shh_count"
+)
+
+# --- Variable Management --------------------------------------------------
+
+# Safely assign value to variable by name
+setvar() {
+    validate_var_name "$1" setvar
+    eval "$1=\$2"
+}
+
+# Validate variable name pattern
+validate_var_name() {
+    case "$1" in
+        '' | [0-9]* | *[!a-zA-Z0-9_]*)
+            fatal_arg "${2:-sh-helpers}: invalid variable name: ${1:-(null)}" ;;
+    esac
+}
+
+# Export variable only if value is different, with logging
+export_if_changed() {
+    validate_var_name "$1" export_if_changed
+    _shh_read "$1"
+    if str_ne "$_shh_value" "$2"; then
+        export "$1=$2"
+        info "Set $1"
+    fi
+}
+
+# Command substitution strips trailing newlines. Read the exact scalar for
+# fallback and validation so the caller gets precisely what was checked.
+_shh_read() {
+    validate_var_name "$1" _shh_read
+    eval "_shh_value=\${$1-}"
+}
+
+# Safely expand environment variable
+expand_env() {
+    validate_var_name "$1" expand_env
+    eval "printf '%s' \"\${$1-}\""
+}
+
+# Get environment variable names matching pattern
+get_env_var_names() (
+    _shh_pattern="${1:-^[A-Z][A-Z0-9_]*$}"
+    env | cut -d= -f1 | grep -E "$_shh_pattern" 2> /dev/null
+)
+
+# Read heredoc content into variable
+var_from_heredoc() {
+    _shh_doc=''
+    while IFS= read -r _shh_line || [ -n "$_shh_line" ]; do
+        _shh_doc="${_shh_doc}${_shh_line}
+"
+    done
+    setvar "$1" "${_shh_doc%?}"
+}
+
+# --- Help Doc -------------------------------------------------------------
+
+if ! _sh_helpers_is_sourced; then
+    var_from_heredoc help_doc << 'EOF'
+╔══════════════════════════════════════════════════════════════════════════════╗
+║         ███████╗ ██████╗ ██████╗ ██████╗ ██╗███████╗██╗  ██╗    ██╗          ║
+║         ██╔════╝██╔═══██╗██╔══██╗██╔══██╗██║██╔════╝██║  ██║   ██╔╝          ║
+║         █████╗  ██║   ██║██████╔╝██████╔╝██║███████╗███████║  ██╔╝           ║
+║         ██╔══╝  ██║   ██║██╔══██╗██╔══██╗██║╚════██║██╔══██║ ██╔╝            ║
+║         ██║     ╚██████╔╝██║  ██║██████╔╝██║███████║██║  ██║██╔╝             ║
+║███████╗██╗╝ ██╗  ╚═══██╗ ╚██╗███████╗██╗ ╚═╝╚██████╗═███████╗██████╗ ███████╗║
+║██╔════╝██║  ██║      ██║  ██║██╔════╝██║     ██╔══██╗██╔════╝██╔══██╗██╔════╝║
+║███████╗███████║█████╗███████║█████╗  ██║     ██████╔╝█████╗  ██████╔╝███████╗║
+║╚════██║██╔══██║╚════╝██╔══██║██╔══╝  ██║     ██╔═══╝ ██╔══╝  ██╔══██╗╚════██║║
+║███████║██║  ██║      ██║  ██║███████╗███████╗██║     ███████╗██║  ██║███████║║
+║╚══════╝╚═╝  ╚═╝      ╚═╝  ╚═╝╚══════╝╚══════╝╚═╝     ╚══════╝╚═╝  ╚═╝╚══════╝║
+╚══════════════════════════════════════════════════════════════════════════════╝
+
+POSIX shell functions helper script
+
+Supports:
+    - Load the functions into current shell by sourcing this script
+    - Use the functions in your script
+
+Core Functions:
+    script_name                 Generate a descriptive name
+    log                         Logs a message with level and script context
+    info                        Logs an informational message (when verbose=true)
+    debug                       Logs a debug message (when debug=true)
+    warn                        Logs a warning message
+    error                       Logs an error message
+    exit_healthy                Exits with success status and optional message (health checks)
+    exit_unhealthy              Exits with failure status and optional message (health checks)
+    exit_success                Exits with success status and optional message (generic)
+    exit_fail                   Exits with failure status and optional message (generic)
+    fatal                       Generic fatal error with custom exit code
+    fatal_arg                   Fatal error for invalid arguments
+    fatal_error                 Fatal error for general errors
+    fatal_command_not_found     Fatal error for missing commands
+    require_arg                 Validation for base args, suggests checking help if missing
+    exit_with_message           Prints message and exits successfully
+
+Comparisons & Validation:
+    is_int                      Checks a non-negative integer and optional range
+    eq, ne, gt, lt, ge, le      Numeric comparison operators
+    str_eq, str_ne              String equality/inequality checks
+    is_true, is_false           Recognise true/false, yes/no, on/off and 1/0
+    is_empty, is_non_empty      String emptiness checks
+    is_pattern                  Validates string against regex pattern
+    charset                     Returns common character sets for validation
+                                (alnum, hex, base64, ascii, env-var, password-safe)
+
+String Operations:
+    split_string                Splits delimited string into space-separated values
+    split_and_join              Splits delimited string and joins with different separator
+    trim                        Removes leading/trailing whitespace
+    tolower, toupper            Case conversion
+    string_match                Generic string pattern matching (shell globs)
+    startswith, endswith        Checks string prefixes/suffixes
+    contains                    Checks if string contains substring
+    encode, decode              Escaping for argument rules
+    len                         Counts bytes
+
+List Operations:
+    is_in                       Checks if item exists in space-separated list
+    first_in                    Finds first item from list A that exists in list B
+    default                     Returns first non-empty value from arguments
+    list_count                  Counts elements in space-separated list
+
+Variable Management:
+    setvar                      Safely assigns value to variable by name
+    validate_var_name           Validates variable name pattern
+    export_if_changed           Export variable only if value is different, with logging
+    expand_env                  Safely expands environment variable
+    get_env_var_names           Get environment variable names matching pattern
+    var_from_heredoc            Reads heredoc content into variable
+
+Arrays & Collections:
+    join                        Joins array elements with separator
+    append_csv                  Appends value with comma separator
+    append_psv                  Appends value with pipe separator
+    append_spaced               Appends value with space separator
+
+File Operations:
+    is_file                     Checks if path is a regular file
+    is_non_empty_file           Checks if file exists and is not empty
+    is_dir                      Checks if path is a directory
+    is_non_empty_dir            Checks if directory exists and has content
+    is_executable               Checks if file is executable
+    read_file_value             Reads file into variable with error handling and debug logging
+
+Command / Binary helpers:
+    command_exists              Checks if a command is available in PATH
+    retry                       Retries with a one-second delay between attempts
+
+Network helpers:
+    get_ip                      Detects an address or falls back to 127.0.0.1
+    wait_for_port               Polls a port using nc -z -w 1
+
+Argument builder and parser:
+    arg_value                   Defines string value argument
+    arg_int                     Defines integer argument with optional range validation
+    arg_enum                    Defines enum argument with constrained value set
+    arg_dir                     Defines directory argument with optional existence check
+    arg_file                    Defines file argument with optional existence and non-empty check
+    arg_bool                    Normalises true/false, yes/no, on/off or 1/0 (case insensitive)
+    arg_array                   Defines array argument, joins repeated values with spaces
+    parse_args                  Processes declared options
+
+    Common arg_* flags:
+        -v <var>       Variable name to store value
+        -f <flag>      Flag name (repeatable: -f "--long" -f "-l")
+        -e <env>       Environment variable(s) to check (repeatable)
+        -d <default>   Literal default if not provided
+        -r             Mark as required (fatal error if missing)
+
+    Type-specific flags:
+        arg_int:            -g <min> -l <max>    Range validation (greater/less or equal to)
+        arg_enum:           -o <option>          Valid values (repeatable: -o val1 -o val2)
+        arg_file/arg_dir:   -c                   Check file is non-empty / directory exists
+
+    Key behaviors:
+        - Declare variables before calling arg_* functions to avoid shellcheck warnings
+        - parse_args consumes -- or stops before the first positional argument
+        - Use shift "$PARSE_ARGS_CONSUMED" to access positional arguments
+        - Resolution order: flag → environment variable → default
+        - Automatically adds --help/-h, --version/-v, --debug/-D, --verbose/-V
+
+Options:
+    --debug, -D                 Enable debug output
+    --verbose, -V               Enable verbose output
+    --version, -v               Show version information
+    --help, -h                  Show this help message
+
+Example:
+    # Display help
+    ./sh-helpers --help
+
+    # Intended usage via sourcing
+    . ./sh-helpers
+EOF
+fi
+
+# --- Arrays & Collections -------------------------------------------------
+
+join() (
+    _shh_join_sep="$1" _shh_join_result="" _shh_join_next=""
+    shift
+    for _shh_arg in "$@"; do
+        _shh_join_result="$_shh_join_result$_shh_join_next$_shh_arg"
+        _shh_join_next=$_shh_join_sep
+    done
+    printf '%s\n' "$_shh_join_result"
+)
+
+append() {
+    validate_var_name "$2" append
+    eval "$2=\"\${$2:+\${$2}\$1}\$3\""
+}
+append_csv() { append "," "$1" "$2"; }
+append_psv() { append "|" "$1" "$2"; }
+append_spaced() { append " " "$1" "$2"; }
+
+# Split delimited string and join with different separator
+split_and_join() (
+    [ -n "$2" ] || fatal_arg "split_and_join: empty delimiter"
+    _shh_remainder=$1
+    while :; do
+        case "$_shh_remainder" in
+            *"$2"*)
+                printf '%s%s' "${_shh_remainder%%"$2"*}" "$3"
+                _shh_remainder=${_shh_remainder#*"$2"}
+                ;;
+            *) printf '%s' "$_shh_remainder"; break ;;
+        esac
+    done
+)
+
+# --- File Operations ------------------------------------------------------
+
+is_file() { test -f "$1"; }
+is_non_empty_file() { test -f "$1" && test -s "$1"; }
+is_dir() { test -d "$1"; }
+is_non_empty_dir() { is_dir "$1" && [ "$(ls -A "$1" 2> /dev/null)" ]; }
+is_executable() { test -x "$1"; }
+
+read_file_value() {
+    [ -n "$1" ] || return 0
+    _shh_file_value=$(cat < "$1") || fatal_error "Failed to read ${3:-value} from: $1"
+    setvar "$2" "$_shh_file_value"
+    debug "Using ${3:-value} from file: $1"
+}
+
+# --- Command / Binary helpers ---------------------------------------------
+
+command_exists() { command -v "$1" > /dev/null 2>&1; }
+
+# Run callbacks in the caller's shell, keeping nested retry counts separate.
+_shh_attempt() {
+    shift
+    "$@"
+}
+
+retry() {
+    if ! is_int "${1:-}" || [ "$#" -lt 2 ]; then fatal_arg "retry: expected COUNT COMMAND"; fi
+    # Strip leading zeros before arithmetic in shells with octal literals.
+    _shh_left=${1#"${1%%[!0]*}"}
+    shift
+    set -- "${_shh_left:-0}" "$@"
+    while gt "$1" 0; do
+        _shh_attempt "$@" && return 0
+        _shh_left=$(($1 - 1))
+        shift
+        set -- "$_shh_left" "$@"
+        gt "$1" 0 && sleep 1
+    done
+    return 1
+}
+
+# --- Network helpers ------------------------------------------------------
+
+# Get first non-loopback IP address
+get_ip() (
+    # macOS / BSD / BusyBox: try hostname -i
+    if command_exists hostname; then
+        _shh_ip_addr=$(hostname -i 2>/dev/null | awk '{
+            for (i=1; i<=NF; i++) if ($i !~ /^127[.]/ && $i != "::1") {print $i; exit}
+        }')
+        is_non_empty "$_shh_ip_addr" && printf '%s\n' "$_shh_ip_addr" && return 0
+    fi
+
+    # Linux: best method
+    if command_exists ip; then
+        _shh_ip_addr=$(ip route get 1.1.1.1 2> /dev/null | awk '/src/ {for (i=1; i<NF; i++) if ($i=="src") {print $(i+1); exit}}' 2> /dev/null)
+        is_non_empty "$_shh_ip_addr" && printf '%s' "$_shh_ip_addr" && return 0
+    fi
+
+    # macOS / BSD fallback
+    if command_exists ifconfig; then
+        _shh_ip_addr=$(ifconfig 2> /dev/null | awk '/inet / && $2 !~ /^127/ {print $2; exit}' 2> /dev/null)
+        is_non_empty "$_shh_ip_addr" && printf '%s' "$_shh_ip_addr" && return 0
+    fi
+
+    # Safe default
+    printf '%s\n' "127.0.0.1"
+)
+
+# Wait for network port to become available
+wait_for_port() {
+    _shh_wait_host="${1}" _shh_wait_port="${2}" _shh_wait_timeout="${3:-60}"
+    is_int "$_shh_wait_port" 1 65535 || fatal_arg "wait_for_port: expected a port from 1 to 65535"
+    is_int "$_shh_wait_timeout" || fatal_arg "wait_for_port: timeout must be an integer (seconds)"
+    command_exists nc || return 1
+    _shh_wait_count=0
+    while lt "$_shh_wait_count" "$_shh_wait_timeout"; do
+        if nc -z -w 1 "$_shh_wait_host" "$_shh_wait_port" > /dev/null 2>&1; then
+            return 0
+        fi
+        _shh_wait_count=$((_shh_wait_count + 1))
+        lt "$_shh_wait_count" "$_shh_wait_timeout" && sleep 1
+    done
+    return 1
+}
+
+# --- Argument builder and parser ------------------------------------------
+
+# Generic getopts parser for arg_* functions
+_parse_arg_options() {
+    OPTIND=1 _shh_decl_optstring="$1" _shh_decl_result_var="$2" _shh_decl_var="" _shh_decl_flags=""
+    _shh_decl_env="" _shh_decl_def="" _shh_decl_min="" _shh_decl_max=""
+    _shh_decl_required="" _shh_decl_check="" _shh_decl_enum_opts=""
+    shift 2 # Shift past optstring and result_var so getopts can read the actual arguments
+
+    while getopts "$_shh_decl_optstring" _shh_decl_opt; do
+        case "$_shh_decl_opt" in
+            v) validate_var_name "$OPTARG" "$_shh_decl_result_var"; _shh_decl_var="${OPTARG:-}" ;;
+            f)
+                case "$OPTARG" in
+                    '' | *[',;|']*) fatal_arg "$_shh_decl_result_var: invalid flag" ;;
+                esac
+                append_csv _shh_decl_flags "$OPTARG"
+                ;;
+            e) validate_var_name "$OPTARG" "$_shh_decl_result_var"; append_csv _shh_decl_env "$OPTARG" ;;
+            d) _shh_decl_def="$(encode "${OPTARG:-}")" ;;
+            g) _shh_decl_min="${OPTARG:-}" ;;
+            l) _shh_decl_max="${OPTARG:-}" ;;
+            o) is_non_empty "$OPTARG" && append_csv _shh_decl_enum_opts "$(encode "${OPTARG}")" ;;
+            r) _shh_decl_required="1" ;;
+            c) _shh_decl_check="1" ;;
+            :) fatal_arg "$_shh_decl_result_var -$OPTARG requires an argument" ;;
+            \?) fatal_arg "$_shh_decl_result_var unknown option -$OPTARG" ;;
+        esac
+    done
+    shift "$((OPTIND - 1))"
+    [ "$#" -eq 0 ] || fatal_arg "$_shh_decl_result_var: unexpected declaration argument"
+    [ -n "$_shh_decl_var" ] || fatal_arg "$_shh_decl_result_var: missing -v"
+    case "$_shh_decl_var" in _shh_* | _sh_helpers_idempotency_check | arg_rules | PARSE_ARGS_CONSUMED) fatal_arg "$_shh_decl_result_var: reserved destination $_shh_decl_var" ;; esac
+    for _shh_decl_bound in "$_shh_decl_min" "$_shh_decl_max"; do
+        [ -z "$_shh_decl_bound" ] || is_int "$_shh_decl_bound" || fatal_arg "$_shh_decl_result_var: invalid bound"
+    done
+    if [ -n "$_shh_decl_min" ] && [ -n "$_shh_decl_max" ] && gt "$_shh_decl_min" "$_shh_decl_max"; then
+        fatal_arg "$_shh_decl_result_var: minimum exceeds maximum"
+    fi
+    # An absent boolean flag defaults to false unless the caller supplied a default.
+    if [ "$_shh_decl_result_var" = arg_bool ] && [ -z "$_shh_decl_def" ]; then _shh_decl_def=false; fi
+
+    # Return the parsed values
+    _shh_decl_result="var=${_shh_decl_var};flags=${_shh_decl_flags}"
+    is_non_empty "$_shh_decl_env" && _shh_decl_result="${_shh_decl_result};env=${_shh_decl_env}"
+    is_non_empty "$_shh_decl_def" && _shh_decl_result="${_shh_decl_result};def=${_shh_decl_def}"
+    is_non_empty "$_shh_decl_min" && _shh_decl_result="${_shh_decl_result};min=${_shh_decl_min}"
+    is_non_empty "$_shh_decl_max" && _shh_decl_result="${_shh_decl_result};max=${_shh_decl_max}"
+    is_non_empty "$_shh_decl_enum_opts" && _shh_decl_result="${_shh_decl_result};options=${_shh_decl_enum_opts}"
+    is_non_empty "$_shh_decl_required" && _shh_decl_result="${_shh_decl_result};required"
+    is_non_empty "$_shh_decl_check" && _shh_decl_result="${_shh_decl_result};check"
+    printf '%s\n' "$_shh_decl_result"
+    return 0
+}
+
+_shh_arg_common=":v:f:e:d:r" arg_rules=""
+# getopts and its scratch variables run inside the command substitution.
+_shh_add_rule() {
+    _shh_kind=$1
+    shift
+    _shh_spec=$(_parse_arg_options "$@") || exit "$?"
+    append_psv arg_rules "type=$_shh_kind;$_shh_spec"
+}
+
+arg_value() { _shh_add_rule value "$_shh_arg_common" arg_value "$@"; }
+arg_int() { _shh_add_rule int "${_shh_arg_common}g:l:" arg_int "$@"; }
+arg_dir() { _shh_add_rule dir "${_shh_arg_common}c" arg_dir "$@"; }
+arg_file() { _shh_add_rule file "${_shh_arg_common}c" arg_file "$@"; }
+arg_array() { _shh_add_rule array "$_shh_arg_common" arg_array "$@"; }
+arg_enum() { _shh_add_rule enum "${_shh_arg_common}o:" arg_enum "$@"; }
+arg_bool() { _shh_add_rule bool "$_shh_arg_common" arg_bool "$@"; }
+
+# Validate the current _parse_rule fields against the resolved value.
+_validate_arg_value() {
+    _shh_label=${_shh_flags:-$_shh_var}
+    if [ -n "$_shh_env" ]; then
+        _shh_label="${_shh_flags:+$_shh_flags or }$_shh_env"
+    fi
+    # Optional values may remain empty even when a type or file check is set.
+    if [ -z "$1" ]; then
+        [ -z "$_shh_required" ] || fatal_arg "$_shh_label is required. Run with --help for usage"
+        return 0
+    fi
+    case "$_shh_type" in
+        int)
+            is_int "$1" || fatal_arg "$_shh_label must be a non-negative integer"
+            if [ -n "$_shh_min" ] && ! ge "$1" "$_shh_min"; then
+                fatal_arg "$_shh_label must be >= $_shh_min"
+            fi
+            if [ -n "$_shh_max" ] && ! le "$1" "$_shh_max"; then
+                fatal_arg "$_shh_label must be <= $_shh_max"
+            fi
+            ;;
+        bool)
+            if is_true "$1"; then
+                setvar "$_shh_var" true
+            elif is_false "$1"; then
+                setvar "$_shh_var" false
+            else
+                fatal_arg "$_shh_label expects true/false, yes/no, on/off or 1/0"
+            fi
+            ;;
+        enum)
+            case "$1" in *'
+'*) fatal_arg "$_shh_label must be a single line" ;; esac
+            case ",$_shh_options," in
+                *",$(encode "$1"),"*) ;;
+                *) fatal_arg "$_shh_label must be one of: $(decode "$_shh_options")" ;;
+            esac
+            ;;
+        dir)
+            if [ -n "$_shh_check" ] && ! is_dir "$1"; then
+                fatal_arg "$_shh_label must be an existing directory"
+            fi
+            ;;
+        file)
+            if [ -n "$_shh_check" ] && ! is_non_empty_file "$1"; then
+                fatal_arg "$_shh_label must be a non-empty regular file"
+            fi
+            ;;
+    esac
+}
+
+# Parse a rule string into components
+_parse_rule() {
+    _shh_type="" _shh_var="" _shh_flags="" _shh_env="" _shh_def=""
+    _shh_min="" _shh_max="" _shh_required="" _shh_check="" _shh_options=""
+    _shh_fields="$1;"
+    while [ -n "$_shh_fields" ]; do
+        _shh_part=${_shh_fields%%;*}
+        _shh_fields=${_shh_fields#*;}
+
+        case "$_shh_part" in
+            type=*) _shh_type=${_shh_part#type=} ;;
+            var=*) _shh_var=${_shh_part#var=} ;;
+            flags=*) append_csv _shh_flags "${_shh_part#flags=}" ;;
+            env=*) append_csv _shh_env "${_shh_part#env=}" ;;
+            def=*) _shh_def=${_shh_part#def=} ;;
+            min=*) _shh_min=${_shh_part#min=} ;;
+            max=*) _shh_max=${_shh_part#max=} ;;
+            options=*) _shh_options=${_shh_part#options=} ;;
+            required*) _shh_required="1" ;;
+            check*) _shh_check="1" ;;
+        esac
+    done
+}
+
+# Main argument parser
+parse_args() {
+    # Keep built-ins out of arg_rules so repeated calls do not duplicate them.
+    # Application flags take precedence over debug and verbose aliases.
+    _shh_rules="${arg_rules:+$arg_rules|}"
+    _shh_rules="${_shh_rules}type=bool;var=debug;flags=--debug,-D;def=false|"
+    _shh_rules="${_shh_rules}type=bool;var=verbose;flags=--verbose,-V;def=false|"
+
+    # Track how many arguments were processed
+    PARSE_ARGS_CONSUMED=0
+
+    # Parse arguments directly using shift
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --)
+                PARSE_ARGS_CONSUMED=$((PARSE_ARGS_CONSUMED + 1))
+                break
+                ;; # Stop processing at -- for chain execution
+            --help | -h) help ;;
+            --version | -v) version ;;
+            -*)
+                # Match whole aliases in declaration order. Help and version are reserved.
+                case "$1" in *,*) unknown_option "$1" ;; esac
+                _shh_rest=$_shh_rules
+                while [ -n "$_shh_rest" ]; do
+                    _parse_rule "${_shh_rest%%|*}"
+                    case ",$_shh_flags," in
+                        *",$1,"*) break ;;
+                    esac
+                    _shh_rest=${_shh_rest#*|}
+                done
+                [ -n "$_shh_rest" ] || unknown_option "$1"
+                if [ "$_shh_type" != bool ] && [ "$#" -lt 2 ]; then
+                    fatal_arg "$1 requires a value"
+                fi
+
+                # A value can start with a dash. Only recognise -- at an option boundary.
+                case "$_shh_type" in
+                    bool)
+                        setvar "$_shh_var" "true"
+                        PARSE_ARGS_CONSUMED=$((PARSE_ARGS_CONSUMED + 1))
+                        shift
+                        ;;
+                    array)
+                        append_spaced "$_shh_var" "$2"
+                        PARSE_ARGS_CONSUMED=$((PARSE_ARGS_CONSUMED + 2))
+                        shift 2
+                        ;;
+                    *)
+                        setvar "$_shh_var" "$2"
+                        PARSE_ARGS_CONSUMED=$((PARSE_ARGS_CONSUMED + 2))
+                        shift 2
+                        ;;
+                esac
+                ;;
+            *) break ;;
+        esac
+
+    done
+
+    # Preserve supplied values, then try environment names in declaration order.
+    _shh_rest=$_shh_rules
+    while [ -n "$_shh_rest" ]; do
+        _parse_rule "${_shh_rest%%|*}"
+        _shh_rest=${_shh_rest#*|}
+        _shh_read "$_shh_var"
+        [ -z "$_shh_value" ] || continue
+        _shh_names="${_shh_env:+$_shh_env,}"
+        while [ -n "$_shh_names" ]; do
+            _shh_read "${_shh_names%%,*}"
+            if [ -n "$_shh_value" ]; then
+                setvar "$_shh_var" "$_shh_value"
+                continue 2
+            fi
+            _shh_names=${_shh_names#*,}
+        done
+        # Defaults were already expanded by the caller. Never evaluate them again.
+        if [ -n "$_shh_def" ]; then
+            setvar "$_shh_var" "$(decode "$_shh_def")"
+        fi
+    done
+
+    # Validate the resolved destinations regardless of which source supplied them.
+    _shh_rest=$_shh_rules
+    while [ -n "$_shh_rest" ]; do
+        _parse_rule "${_shh_rest%%|*}"
+        _shh_rest=${_shh_rest#*|}
+        _shh_read "$_shh_var"
+        _validate_arg_value "$_shh_value"
+    done
+
+    # Enable verbose also when debug is set
+    if is_true "$debug"; then
+        verbose="true"
+    fi
+
+    return 0
+}
+
+# --- Direct helper call handler -------------------------------------------
+
+if ! _sh_helpers_is_sourced; then
+    parse_args "$@"
+fi

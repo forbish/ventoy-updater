@@ -1,0 +1,12 @@
+/ventoy-manifest.yaml
+/ventoy-manifest.lock.json
+
+# Local media, scratch data and interrupted lock writes
+/assets/
+/work/
+/.ventoy-lock.*
+/.ventoy-lock-rows.*
+*.iso
+*.qcow2
+*.img
+*.part
