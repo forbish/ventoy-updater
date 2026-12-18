@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   test:
+    name: Test (Windows)
     runs-on: windows-latest
     timeout-minutes: 10
     steps:

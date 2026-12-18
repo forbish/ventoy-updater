@@ -564,9 +564,9 @@ EOF
            str_eq "$(blkid -p -s UUID -o value -- "$data")" "$media_uuid"
     )
     workspace=$(mktemp -d -- "${TMPDIR:-/var/tmp}/ventoy-boot.XXXXXXXX") || exit 1
-    # The EXIT trap also calls this on an interrupted write.
-    # shellcheck disable=SC2317
-    # Restore mount state on exit and retain recovery evidence after a failed update.
+    # Called indirectly by the EXIT trap to restore the mount state and retain
+    # recovery evidence after a failed or interrupted update.
+    # shellcheck disable=SC2317,SC2329
     cleanup_boot() {
         cleanup_status=$?
         if eq "$detached" 1; then
@@ -1281,7 +1281,7 @@ apply_image() (
     umask 077
     workspace=$(mktemp -d -- "${staging%/}/ventoy-refresh.XXXXXXXX")
     # Called by the EXIT trap, including on ordinary command failures.
-    # shellcheck disable=SC2317
+    # shellcheck disable=SC2317,SC2329
     cleanup() {
         cleanup_status=$?
         trap - EXIT
