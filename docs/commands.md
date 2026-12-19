@@ -2,7 +2,9 @@
 
 [Quick start](../README.md)
 
-`--update` (`-u`) checks the manifest, tools, space and drive identity before replacing images. Add `--dry-run` (`-n`) to preview. Use `--install` (`-i`) for [weekly scheduling](automation.md). The [sh-helpers](../sh-helpers) switches are `-V` for progress, `-D` for diagnostics, `-v` for version and `-h` for help.
+`--update` (`-u`) checks the manifest, tools, space and drive identity before replacing images. Add `--dry-run` (`-n`) to preview. Use `--deploy` (`-d`) for [weekly scheduling](automation.md). The [sh-helpers](../sh-helpers) switches are `-V` for progress, `-D` for diagnostics, `-v` for version and `-h` for help.
+
+Use `-g` to [choose images](images.md) or `-i` for [first-time Linux installation](provisioning.md#initialize-a-new-stick). The installer erases the selected disk after confirmation.
 
 ## Choose a stick
 
@@ -36,7 +38,7 @@ sh "$usb/ventoy-updater" -u -n
 sh "$usb/ventoy-updater" -u
 ```
 
-Keep cron, lockfiles and bootloader maintenance on the trusted host. If migrating, resolve pending recovery before retiring old files. Existing image-only cron jobs keep their behaviour until you run `--install` again.
+Keep cron, lockfiles and bootloader maintenance on the trusted host. If migrating, resolve pending recovery before retiring old files. Existing image-only cron jobs keep their behaviour until you run `--deploy` again.
 
 ## macOS
 

@@ -6,7 +6,7 @@ lab=$(mktemp -d /var/tmp/ventoy-test.XXXXXXXX)
 trap 'rm -rf -- "$lab"' EXIT
 media=$(mktemp -d /dev/shm/ventoy-test.XXXXXXXX)
 trap 'rm -rf -- "$lab" "$media"' EXIT
-cp sh-helpers ventoy-manifest.py ventoy-updater ventoy-provision ventoy-manifest.yaml.example "$lab"
+cp sh-helpers ventoy-manifest.py ventoy-updater ventoy-manifest.yaml.example "$lab"
 cd "$lab"
 mkdir bin "$media/ventoy" scratch
 # Capture the host tools before installing test doubles (/bin on Alpine).
@@ -71,8 +71,8 @@ cat >bin/udevadm <<'EOF'
 echo "$*"
 EOF
 sed '/^main /,$d' ventoy-updater >probe
-sed '/^# shellcheck source=ventoy-updater/,$d' ventoy-provision >>probe
 cat >>probe <<'EOF'
+if confirm_install /dev/disk/by-id/usb-fixture </dev/null; then exit 1; fi
 (
     lock_disk coordination/disk
     if flock -s -n coordination/disk true; then exit 1; fi
@@ -102,16 +102,41 @@ invalid() {
 }
 (cd / && cli -h) >help.txt
 # Keep first-use help short. Advanced operations stay in the reference.
-test "$(wc -l <help.txt)" -le 16
-for action in update install dry-run verbose debug version help; do
+test "$(wc -l <help.txt)" -le 42
+for action in generate deploy update install dry-run verbose debug version help; do
     grep -qw -- "--$action" help.txt
 done
 if grep -Eq -- '--(apply|validate|init|erase|doctor|locked|check|with-bootloader)' help.txt; then exit 1; fi
-run_script "$lab/ventoy-provision" --help | grep -q -- '--erase'
+grep -q '████' help.txt
+grep -q 'Examples:' help.txt
+rm "$manifest"
+printf '1 2\nn\n' | reject cli -g
+test ! -e "$manifest"
+printf '99\n' | reject cli --generate
+printf '+\nrescue\nhttp://example.org/bad.iso\n' | reject cli --generate
+grep -q 'Use HTTPS' failure.log
+printf '6 +\nserver.iso\n%064d\nutility\nhttps://example.org/test.iso\nTest.iso\n%064d\ny\n' 1 2 | cli --generate
+cli --validate
+rm "$manifest"
+test ! -e "$manifest"
+printf '1,2 3 4 5\ny\n' | cli -g
+cli --validate
+cp "$manifest" generated
+reject cli --generate
+cmp "$manifest" generated
+rm "$manifest"
+printf '+\nrescue\n/srv/test.iso\nTest.iso\n%064d\ny\n' 0 | cli --generate
+cli --validate
+cp "$manifest.example" "$manifest"
+invalid -g -u
+invalid -g -d
+invalid -i -d
+reject cli -i -n "$lab" "$id"
+grep -q 'whole-disk' failure.log
 invalid --init "$media" "$id"
 invalid --update --erase "$media" "$id"
 invalid -u -i
-invalid -n -i
+invalid -n -d
 invalid --update -u
 invalid --dry-run --apply
 invalid -u --locked
@@ -222,7 +247,7 @@ EOF
 chmod +x route
 run_script "$lab/route" -u -n
 test ! -e "$media/test.iso"
-run_script "$lab/route" -i
+run_script "$lab/route" -d
 run_script "$lab/route" --update
 cmp image "$media/test.iso"
 printf '%s\n' --check-ventoy install --update-ventoy | cmp - routes
@@ -234,7 +259,7 @@ if [ "$(id -u)" != 0 ]; then
     cli -u
     cmp image "$media/test.iso"
     rm "$media/test.iso"
-    reject cli -i
+    reject cli -d
     grep -q 'trusted host' failure.log
 fi
 inventory 2
@@ -458,7 +483,7 @@ ln -s /usr/bin/printf limited/printf
 for tool in id uname stat dirname realpath tr grep sed cut awk cat date python3 jq sha256sum sha512sum curl findmnt flock df sync mktemp sort cmp zstd sh readlink wc head tail; do
     ln -s "$(command -v "$tool")" "limited/$tool"
 done
-PATH=$lab/limited reject run_script "$lab/ventoy-provision" --erase "$lab/empty" "$lab/no-device"
+PATH=$lab/limited reject cli --install "$lab/empty" "$lab/no-device"
 grep -F 'Missing command: qemu-img' failure.log
 # Check the production space guard without requiring a large CI filesystem.
 # Only this 8 KiB conversion uses the synthetic scratch-space report.
@@ -560,7 +585,7 @@ unset VENTOY_REFRESH_RESUME
 qemu-img check -q -f qcow2 "$target"
 run --write-lock
 cp "$target" .
-VENTOY_LOCK_SOURCE=$lab PATH=$lab/limited reject run_script "$lab/ventoy-provision" --locked --erase "$lab/empty" "$lab/no-device"
+VENTOY_LOCK_SOURCE=$lab PATH=$lab/limited reject cli --install --locked "$lab/empty" "$lab/no-device"
 grep -F 'Media preflight passed' failure.log
 forge
 VENTOY_LOCK_SOURCE=$lab run --apply --locked

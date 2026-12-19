@@ -10,23 +10,24 @@ On Debian or Proxmox VE, mount your [Secure Boot Ventoy stick](docs/recovery.md#
 
 ```sh
 sudo apt install ca-certificates curl jq python3-yaml util-linux
-test -e ventoy-manifest.yaml || cp ventoy-manifest.yaml.example ventoy-manifest.yaml
+./ventoy-updater -g
 sudo ./ventoy-updater --update --dry-run
 ```
 
-The [example](ventoy-manifest.yaml.example) keeps a Proxmox VE installer and a Debian cloud image. Edit `ventoy-manifest.yaml` to [choose other images](docs/images.md). Unlisted files stay on the stick.
+Choose images and review the YAML before saving. Already have `ventoy-manifest.yaml`? Skip `-g`. See the [example](ventoy-manifest.yaml.example) for [custom sources](docs/images.md). Unlisted files stay on the stick.
 
 | To… | Run |
 | --- | --- |
+| [Install Ventoy on a new USB](docs/provisioning.md#initialize-a-new-stick) **(erases the selected disk)** | `sudo ./ventoy-updater -i` |
 | Preview changes | `sudo ./ventoy-updater -u -n` |
 | Update images and Ventoy | `sudo ./ventoy-updater -u` |
-| [Schedule weekly updates](docs/automation.md) from a root-owned installation | `sudo ./ventoy-updater -i` |
+| [Schedule weekly updates](docs/automation.md) from a root-owned installation | `sudo ./ventoy-updater -d` |
 
 With several sticks attached, [specify the target](docs/commands.md#choose-a-stick). A [portable copy](docs/commands.md#run-from-the-usb) updates its own images without sudo.
 
 ## Other hosts
 
-- **Windows** · Use PowerShell 7.3+ and Python with PyYAML. Run `.\ventoy-updater.ps1 -Update -DryRun`, then `.\ventoy-updater.ps1 -Update`. Use `-Install` for a weekly task.
+- **Windows** · Use PowerShell 7.3+ and Python with PyYAML. Start with `.\ventoy-updater.ps1 -Generate`. Run `.\ventoy-updater.ps1 -Update -DryRun`, then `.\ventoy-updater.ps1 -Update`. Use `-Deploy` for a weekly task.
 - **macOS** · [Experimental image updates](docs/commands.md#macos) use the same POSIX command with GNU utilities.
 
 Bootloader updates require a privileged Linux host. Use `--help` for the short command list.

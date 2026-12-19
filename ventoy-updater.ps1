@@ -8,7 +8,9 @@ the manifest and the drive before writing. For Ventoy itself use Linux.
 Refresh images on a mounted Ventoy USB.
 .PARAMETER DryRun
 Preview changes without writing to the drive.
-.PARAMETER Install
+.PARAMETER Generate
+Create a starter YAML manifest without writing to USB.
+.PARAMETER Deploy
 Schedule weekly image updates with Task Scheduler.
 .PARAMETER Version
 Show the version.
@@ -35,7 +37,7 @@ Python executable with PyYAML available in isolated mode. Defaults to python.
 .EXAMPLE
 .\ventoy-updater.ps1 -Update
 .EXAMPLE
-.\ventoy-updater.ps1 -Install
+.\ventoy-updater.ps1 -Deploy
 #>
 
 #requires -Version 7.3
@@ -43,7 +45,8 @@ Python executable with PyYAML available in isolated mode. Defaults to python.
 param(
     [Alias('u')][switch]$Update,
     [Alias('n')][switch]$DryRun,
-    [Alias('i')][switch]$Install,
+    [Alias('d')][switch]$Deploy,
+    [Alias('g')][switch]$Generate,
     [switch]$Version,
     [Alias('h')][switch]$Help,
     [Parameter(Position=0)]
@@ -524,18 +527,28 @@ function Invoke-VentoyUpdater {
     Set-StrictMode -Version Latest
     if ($Help) {
         return 'ventoy-updater.ps1 -Update [-DryRun] [-DriveLetter X]
-ventoy-updater.ps1 -Install [-DriveLetter X]
+ventoy-updater.ps1 -Deploy [-DriveLetter X]
 
   -u  -Update   Refresh managed images
   -n  -DryRun   Preview changes
-  -i  -Install  Schedule weekly image updates
+  -g  -Generate Choose starter images and preview a new manifest
+  -d  -Deploy   Schedule weekly image updates
   -Verbose  -Debug  -Version  -Help'
     }
     if ($Version) { return 'forbish/ventoy-updater v0.1.0-dev' }
-    $routine = $Update -or $DryRun -or $Install
+    if ($Generate) {
+        if ($legacyAction -or $Update -or $DryRun -or $Deploy -or $Locked -or $PartitionId -or $DriveLetter) {
+            throw 'Choose -Generate by itself.'
+        }
+        $exe = (Get-Command $Python -CommandType Application -ErrorAction Stop)[0].Source
+        & $exe -I (Join-Path $PSScriptRoot 'ventoy-manifest.py') (Join-Path $PSScriptRoot 'ventoy-manifest.yaml') --generate
+        if ($LASTEXITCODE -ne 0) { throw 'Manifest was not created.' }
+        return
+    }
+    $routine = $Update -or $DryRun -or $Deploy
     if ($routine) {
-        if ($legacyAction -or ($Install -and ($Update -or $DryRun -or $Locked))) {
-            throw 'Choose -Update [-DryRun] or -Install.'
+        if ($legacyAction -or ($Deploy -and ($Update -or $DryRun -or $Locked))) {
+            throw 'Choose -Update [-DryRun] or -Deploy.'
         }
         $Action = if ($DryRun) { 'Check' } else { 'Apply' }
     }
@@ -577,7 +590,7 @@ ventoy-updater.ps1 -Install [-DriveLetter X]
             $media.Identity = Get-VentoyIdentity $media
             Assert-VentoyMedia $media
             if ($Action -eq 'Doctor') { Repair-VentoyTransaction $media $Action; return 'Host and media checks passed.' }
-            if ($Install) {
+            if ($Deploy) {
                 Repair-VentoyTransaction $media Check
                 return Install-VentoySchedule $media $Python
             }

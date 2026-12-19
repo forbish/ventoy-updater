@@ -17,26 +17,28 @@ sudo ./ventoy-updater --check --locked /mnt/ventoy-usb "$TARGET_PARTUUID"
 
 Keep the lock and manifest together on the host. The lock records the resolved manifest fingerprint, ordered filenames, sizes and source and output digests. It covers managed files only. It does not clone a disk, its identifiers or the Ventoy bootloader. Generate a new lock explicitly after changing the resolved set. Never import an unverified lock from a USB.
 
-Locked replay skips image release discovery. `VENTOY_LOCK_SOURCE` can point to a reference stick or host folder containing exact copies. Missing converted images require the converted outputs. For direct Windows ISOs you can also use `VENTOY_WINDOWS11_ISO`. Other direct downloads can reuse the recorded HTTPS URL while the publisher still serves the exact bytes. Keep copies of short-lived downloads. To provision another stick, combine `ventoy-provision --locked` with the reference directory and review the erase instructions below.
+Locked replay skips image release discovery. `VENTOY_LOCK_SOURCE` can point to a reference stick or host folder containing exact copies. Missing converted images require the converted outputs. For direct Windows ISOs you can also use `VENTOY_WINDOWS11_ISO`. Other direct downloads can reuse the recorded HTTPS URL while the publisher still serves the exact bytes. Keep copies of short-lived downloads. To provision another stick, combine `ventoy-updater --install --locked` with the reference directory and review the erase instructions below.
 
 Linux keeps conversion receipts in host state and ignores old USB `.source` and `.source.part` files. If you have a trusted lock, run `--apply --locked` once on a new host to verify existing files and restore receipts without rebuilding. Without trusted receipts or a lock, run `--update` to rebuild conversions before recording a lock.
 
 ## Initialize a new stick
 
-Use `ventoy-provision` from the same trusted directory as `ventoy-updater`. On Linux, select a whole USB disk with 512-byte logical sectors. Use its stable `/dev/disk/by-id/usb-*` symlink and leave all partitions unmounted. Create an empty mountpoint. Preview the operation and check the printed device, size and serial.
+Run `sudo ./ventoy-updater -i` from a trusted Linux checkout to choose a USB. Create an empty mountpoint such as `/mnt/ventoy-usb` first. If the manifest is missing, the installer offers to create one. Install `parted` and `dosfstools` alongside the updater dependencies.
+
+To supply the disk explicitly, generate your manifest first with `./ventoy-updater -g`. On Linux, select a whole USB disk with 512-byte logical sectors. Use its stable `/dev/disk/by-id/usb-*` symlink and leave all partitions unmounted. Create an empty mountpoint. Preview the operation and check the printed device, size and serial.
 
 ```sh
 ls -l /dev/disk/by-id/usb-*
 printf 'Verified whole-disk USB symlink: '
 read -r USB_BY_ID
 sudo mkdir -p /mnt/ventoy-usb
-sudo ./ventoy-provision /mnt/ventoy-usb "$USB_BY_ID"
+sudo ./ventoy-updater -i -n /mnt/ventoy-usb "$USB_BY_ID"
 ```
 
-**The next command erases the selected USB.** Proceed only after checking the preview and backing up everything you need.
+**The next command erases the selected USB.** Back up everything you need first. Type the displayed USB ID at the terminal to confirm. Press Enter to cancel.
 
 ```sh
-sudo ./ventoy-provision --erase /mnt/ventoy-usb "$USB_BY_ID"
+sudo ./ventoy-updater -i /mnt/ventoy-usb "$USB_BY_ID"
 ```
 
 Before erasure the updater checks tools, minimum scratch space, local source hashes and the Ventoy release package. Locked setup verifies the lock and available reference files and skips conversion requirements. Remote availability and final space needs can still change.

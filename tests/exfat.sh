@@ -58,7 +58,7 @@ chmod 0644 sh-helpers
 echo "# Managed by ventoy-updater.sh for $id" >"/etc/cron.d/ventoy-refresh-$id"
 ./ventoy-updater --install-cron --with-bootloader "$lab/media" "$id"
 grep -q -- '--apply --with-bootloader$' "/etc/cron.d/ventoy-refresh-$id"
-run --install
+run --deploy
 grep -F -- " --update $lab/media $id" "/etc/cron.d/ventoy-refresh-$id"
 run --install-cron
 run --install-cron >repeat.log

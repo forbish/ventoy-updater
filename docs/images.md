@@ -2,6 +2,12 @@
 
 [Back to the quick start](../README.md)
 
+## Choose images
+
+Run `./ventoy-updater -g` or `.\ventoy-updater.ps1 -Generate` without a drive attached. Enter `1 2` for Proxmox VE and Debian cloud, or add `+` for a local file or fixed HTTPS URL with an approved SHA-256. The list comes from the built-in presets. It does not query publishers or guarantee boot compatibility.
+
+Check the YAML and answer `y` to save it beside the updater. Existing manifests stay intact. To add another distribution later, edit `sources` using the [examples](../ventoy-manifest.yaml.example) below.
+
 ## Configure a manifest
 
 Use portable filenames. Windows device names such as `NUL.iso`, `COM1.img` and `AUX.backup.iso` are rejected on both platforms, including legacy names.

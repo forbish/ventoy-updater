@@ -15,9 +15,9 @@ for tool in bash busybox dash zsh python3 curl jq qemu-img shellcheck zstd; do
 done
 python3 -I -c 'import yaml'
 python3 -I tests/macos.py
+python3 -I tests/install.py
 dash -n ventoy-updater
-dash -n ventoy-provision
-shellcheck -x -s sh ventoy-updater ventoy-provision
+shellcheck -x -s sh ventoy-updater
 for script in tests/*.sh; do dash -n "$script"; done
 shellcheck tests/*.sh
 # Exercise the installed shebang and run the complete offline CLI suite in

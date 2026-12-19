@@ -16,7 +16,7 @@ Relative local image paths now resolve beside the installed manifest. Make sure 
 
 ```sh
 updater=/usr/local/lib/ventoy-updater/ventoy-updater
-sudo "$updater" --install
+sudo "$updater" --deploy
 sudo journalctl -t ventoy-updater
 ```
 
@@ -24,7 +24,7 @@ The weekly root job runs Sunday at 03:25 in the host timezone. It skips unmounte
 
 ## Windows
 
-Run `.\ventoy-updater.ps1 -Install` from a stable host directory. Task Scheduler runs `-Update` on Sundays at 03:25 as the signed-in account. The task follows the recorded partition GUID across drive-letter changes. Use a persistent Python installation. Remove the corresponding `ventoy-refresh-<GUID>` task to stop updates.
+Run `.\ventoy-updater.ps1 -Deploy` from a stable host directory. Task Scheduler runs `-Update` on Sundays at 03:25 as the signed-in account. The task follows the recorded partition GUID across drive-letter changes. Use a persistent Python installation. Remove the corresponding `ventoy-refresh-<GUID>` task to stop updates.
 
 ## Bootloader updates
 

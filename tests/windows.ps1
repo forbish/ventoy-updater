@@ -6,7 +6,7 @@ $project = Split-Path $PSScriptRoot
 $command = Join-Path $project 'ventoy-updater.ps1'
 if ((& $command) -cne (& $command -Help)) { throw 'Expected short help without arguments.' }
 $help = Get-Help (Join-Path $project 'ventoy-updater.ps1') -Full
-foreach ($parameter in 'Update','DryRun','Install','Help','Version','Action','DriveLetter','PartitionId','Locked','Reference','Python') {
+foreach ($parameter in 'Update','DryRun','Deploy','Generate','Help','Version','Action','DriveLetter','PartitionId','Locked','Reference','Python') {
     if ($parameter -notin $help.parameters.parameter.name) { throw "Missing help for $parameter" }
 }
 . (Join-Path $project 'ventoy-updater.ps1')
@@ -66,9 +66,10 @@ try {
             if ((Invoke-MockedCommand -u -n -DriveLetter X) -ne 'Check X') { throw 'Preview dispatch failed.' }
             if ((Invoke-MockedCommand -Update -PartitionId $two) -ne 'Apply Y') { throw 'Update dispatch failed.' }
             if ((Invoke-MockedCommand -Update -Locked -DriveLetter X) -ne 'Apply X') { throw 'Replay dispatch failed.' }
-            if ((Invoke-MockedCommand -i -DriveLetter X) -ne "Install $id") { throw 'Install dispatch failed.' }
-            Assert-Rejected { Invoke-MockedCommand -Update -Install } 'Choose'
-            Assert-Rejected { Invoke-MockedCommand -Install -Locked } 'Choose'
+            if ((Invoke-MockedCommand -d -DriveLetter X) -ne "Install $id") { throw 'Install dispatch failed.' }
+            Assert-Rejected { Invoke-MockedCommand -g -u } 'Choose'
+            Assert-Rejected { Invoke-MockedCommand -Update -Deploy } 'Choose'
+            Assert-Rejected { Invoke-MockedCommand -Deploy -Locked } 'Choose'
         }
     }
     $space = 1GB
@@ -100,6 +101,14 @@ try {
     [void][IO.Directory]::CreateDirectory((Split-Path $policy))
     [IO.File]::WriteAllText($policy,'{"control":[{"VTOY_SECURE_BOOT_POLICY":"1"}]}')
     Copy-Item -LiteralPath (Join-Path $project 'ventoy-manifest.py') -Destination $lab
+    # Run the real interactive generator in an isolated directory.
+    if ($IsWindows) {
+        Copy-Item -LiteralPath $command -Destination $lab
+        "1,2","y" | & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File (Join-Path $lab 'ventoy-updater.ps1') -g
+        if ($LASTEXITCODE -or (Read-VentoyManifest $lab python).images.Count -ne 2) {
+            throw 'Windows generator failed.'
+        }
+    }
     $image = Join-Path $lab 'local'
     [IO.File]::WriteAllText($image,'good')
     $digest = (Get-FileHash $image).Hash.ToLowerInvariant()
