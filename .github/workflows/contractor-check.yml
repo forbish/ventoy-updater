@@ -17,4 +17,4 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify vendored sources are in sync
-        uses: forbish/contractor@3eede9fde8722291ce2ea105e09d1aac2f7d1f9d # v1.0.4
+        uses: forbish/contractor@8345c5a6580cf2fc3115a5e594e0497ef6b2536e # v1.0.7
