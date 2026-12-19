@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">Ventoy Updater</title>
+  <defs>
+    <linearGradient id="back" gradientUnits="userSpaceOnUse" x1="144" y1="97" x2="132" y2="463">
+      <stop stop-color="#00bcff"/>
+      <stop offset=".55" stop-color="#007bff"/>
+      <stop offset="1" stop-color="#0046de"/>
+    </linearGradient>
+    <linearGradient id="twist" gradientUnits="userSpaceOnUse" x1="188" y1="98" x2="157" y2="413">
+      <stop stop-color="#66ffff"/>
+      <stop offset=".29" stop-color="#0acfff"/>
+      <stop offset=".56" stop-color="#44edff"/>
+      <stop offset=".82" stop-color="#0cbfff"/>
+      <stop offset="1" stop-color="#0070fb"/>
+    </linearGradient>
+    <linearGradient id="seam" gradientUnits="userSpaceOnUse" x1="79" y1="180" x2="309" y2="125">
+      <stop stop-color="#0059ee"/>
+      <stop offset=".62" stop-color="#0070f6"/>
+      <stop offset="1" stop-color="#0056da"/>
+    </linearGradient>
+    <linearGradient id="tip" gradientUnits="userSpaceOnUse" x1="115" y1="34" x2="360" y2="174">
+      <stop stop-color="#45fafa"/>
+      <stop offset=".34" stop-color="#00cbff"/>
+      <stop offset=".69" stop-color="#008aff"/>
+      <stop offset="1" stop-color="#0054f4"/>
+    </linearGradient>
+    <linearGradient id="silver" x1="0" y1="0" x2=".15" y2="1">
+      <stop stop-color="#fafcff"/>
+      <stop offset=".42" stop-color="#e8ebf0"/>
+      <stop offset=".9" stop-color="#bcc5d2"/>
+      <stop offset="1" stop-color="#e9f1ff"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#05e1fd"/>
+      <stop offset=".46" stop-color="#0090ff"/>
+      <stop offset="1" stop-color="#004ad9"/>
+    </linearGradient>
+    <linearGradient id="blue" x1=".42" y1="0" x2=".52" y2="1">
+      <stop stop-color="#62fffa"/>
+      <stop offset=".18" stop-color="#29f0f9"/>
+      <stop offset=".62" stop-color="#00bdff"/>
+      <stop offset="1" stop-color="#0085fc"/>
+    </linearGradient>
+  </defs>
+
+  <g id="ribbon" transform="translate(0 -11)">
+    <path fill="url(#back)" d="M235 474C118 474 20 377 20 254A215 215 0 0 1 235 39C282 39 329 57 367 89L315 136C289 119 259 112 235 112A142 142 0 0 0 93 254C93 340 163 401 239 401Z"/>
+    <path fill="url(#twist)" d="M224 438C119 429 43 354 43 254C43 228.87 51.12 204.11 63.68 183.04C76.24 161.97 94 144.75 113.73 132.73C133.46 120.72 154.98 113.81 175.71 110.86C196.44 107.92 216.41 108.75 235 112A142 142 0 0 0 93 254C93 340 163 401 239 401Z"/>
+    <path fill="url(#seam)" d="M20 254A215 215 0 0 1 235 39C282 39 329 57 367 89L315 136C289 119 259 112 235 112C216.41 107.26 195.84 105.16 174.25 107.34C152.66 109.52 130.08 116.03 108.78 127.78C87.48 139.53 67.54 156.55 51.84 178.13C36.13 199.71 24.74 225.86 20 254Z"/>
+    <path fill="url(#tip)" d="M20 254A215 215 0 0 1 235 39C282 39 329 57 367 89L388 71Q400 61 397 78L364 174Q361 183 352 180L283 157Q269 152 282 144L321 121C294 102 265 89 235 89C213.4 89 191.45 90.17 169.34 95.49C147.24 100.82 124.86 109.52 103.83 122.83C82.8 136.14 63.24 154.23 48.31 176.67C33.38 199.11 23.25 225.86 20 254Z"/>
+  </g>
+
+  <g id="drive" transform="translate(318 323) rotate(-47)">
+    <g id="plug">
+      <rect x="69" y="-55" width="129" height="114" rx="13" fill="#8b98ab"/>
+      <rect x="69" y="-56" width="126" height="109" rx="12" fill="url(#silver)" stroke="#fff" stroke-width="3"/>
+      <path fill="#252c39" d="M134-33h31v23h-31zM134 9h31v23h-31z"/>
+    </g>
+    <path fill="url(#rim)" d="M-90-79H79Q111-79 111-47V48Q111 80 79 80H-92C-150 80-184 48-184 0C-184-48-148-79-90-79Z"/>
+    <path fill="url(#blue)" d="M-92-73H79Q101-73 101-51V33Q101 55 79 55H-103C-151 55-176 29-176-5C-176-44-144-73-92-73Z"/>
+    <path fill="#adffff" opacity=".55" d="M-176-5C-176-44-144-73-92-73H79Q101-73 101-51Q100-66 77-66H-94Q-164-66-176-5Z"/>
+  </g>
+</svg>
