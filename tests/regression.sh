@@ -139,6 +139,7 @@ grep -q '^Valid manifest' validation.out
 cli --validate
 for sources in '{}' '{proxmox-ve: {}, proxmox-ve: {}}' \
     "{proxmox-ve: {file: $(printf '%0252d' 0).iso}}" \
+    '{proxmox-ve: {file: con.iso}}' '{proxmox-ve: {file: Lpt2.backup.iso}}' \
     '{proxmox-ve: {approved-sha256: bad}}' '{debian-13-cloud: {file: Example.iso}}' \
     '{custom: {provider: pinned, url: "http://example.org/a", file: a.iso}}' \
     '{bad: {provider: sums, base: "https://example.org", selector: "[", file: a.iso}}' \
@@ -164,6 +165,24 @@ local_manifest() {
     printf "version: 2\nsources:\n  test: {provider: local, path: image, file: test.iso, approved-sha256: '%s'}\n" "$(fixture_hash image)" >"$manifest"
 }
 local_manifest
+# Reproduce a portable install on noexec media. Use the same trusted
+# fixture bytes for a manual run. Scheduling and locks must stay off USB.
+mkdir "$media/portable"
+cp ventoy-updater ventoy-manifest.py sh-helpers "$manifest" image "$media/portable/"
+portable() { sh "$media/portable/ventoy-updater" "$media" "$id" "$@"; }
+if [ "$(id -u)" != 0 ]; then
+    portable --doctor
+    portable --apply
+    cmp image "$media/test.iso"
+    rm "$media/test.iso"
+else
+    reject portable --apply
+fi
+reject portable --install-cron
+reject portable --write-lock
+reject portable --apply --with-bootloader
+reject portable --check --locked
+rm -rf "$media/portable"
 cli --check "$media" ABCD-1234
 # Matching artifact bytes alone never authorize moving a legacy file.
 cp image "$media/old.iso"
@@ -214,7 +233,15 @@ fi
 EOF
 cat >bin/cat <<'EOF'
 #!/bin/sh
-case ${2:-} in */source.part) exit 1 ;; esac
+case ${2:-} in
+    */source.part)
+        if [ -e "$lab/corrupt-once" ]; then
+            rm "$lab/corrupt-once"
+            echo corrupt
+            exit 0
+        fi
+        [ -e "$lab/recover" ] || exit 1 ;;
+esac
 exec "$real_cat" "$@"
 EOF
 chmod +x bin/df bin/cat
@@ -231,8 +258,13 @@ reject run --apply
 grep -q 'Restored previous image' failure.log
 grep -qx previous "$media/test.iso"
 test ! -e "$media/test.iso.part"
-rm bin/cat
-run --apply
+grep -q 'attempts=2 status=74' "$media/ventoy-updater.log"
+rm "$media/ventoy-updater.log"
+touch corrupt-once recover
+run --apply 2>retry.log
+grep -q 'USB checksum mismatch' retry.log
+test ! -e "$media/ventoy-updater.log"
+rm bin/cat recover
 rm bin/df
 cmp image "$media/test.iso"
 cli --doctor
@@ -375,6 +407,22 @@ case "$last" in
     https://github.com/siderolabs/talos/releases/download/v1.2.3/metal-amd64.raw.zst)
         args=" $* "
         while [ "$1" != --output ]; do shift; done
+        echo attempt >> "$lab/attempts"
+        if [ -e "$lab/corrupt" ]; then
+            test ! -s "$2" || exit 1
+            tr '\000' x < "$lab/raw.zst" > "$2"
+            exit 0
+        fi
+        if [ -e "$lab/progress" ]; then
+            case "$args" in *" --continue-at - "*) ;; *) exit 1 ;; esac
+            offset=$(stat -c %s "$2")
+            if [ "$offset" -lt 3 ] || [ -e "$lab/limit" ]; then
+                dd if="$lab/raw.zst" bs=1 count=1 skip="$offset" status=none >> "$2"
+                exit 18
+            fi
+            tail -c "+$((offset + 1))" "$lab/raw.zst" >> "$2"
+            exit 0
+        fi
         if [ -e "$lab/interrupt" ]; then head -c 4 "$lab/raw.zst" >"$2"; exit 18; fi
         if [ -s "$2" ]; then
             [ "$(stat -c %s "$2")" = 4 ] || exit 1
@@ -401,10 +449,33 @@ forge
 grep -q 'Cannot lock' failure.log
 fixture_free=1073741824 reject run --apply
 grep -q 'Insufficient scratch space' failure.log
+# A bad complete payload gets one clean restart. Each growing partial
+# gets at most three range resumes. A stalled partial stops immediately.
+: >attempts
+touch corrupt
+VENTOY_REFRESH_RESUME=1 reject run --apply
+test "$(wc -l <attempts)" -eq 2
+grep -q 'attempts=2 status=76' "$media/ventoy-updater.log"
+test -z "$(find state -name '*.download.part*' -print -quit)"
+rm corrupt
+touch progress limit
+: >attempts
+reject run --apply
+test "$(wc -l <attempts)" -eq 4
+grep -q 'attempts=1 status=77' "$media/ventoy-updater.log"
+test -z "$(ls -A scratch)"
+rm limit "$media/ventoy-updater.log"
+: >attempts
+run --apply
+test "$(wc -l <attempts)" -eq 4
+test ! -e "$media/ventoy-updater.log"
+rm progress "$target"
+: >attempts
 touch interrupt
 export VENTOY_REFRESH_RESUME=1
 reject run --apply
 grep -q 'Kept owned partial' failure.log
+test "$(wc -l <attempts)" -eq 2
 rm interrupt
 # Shared scratch and state can cover conversion plus only the missing bytes.
 fixture_free=$((14 * 1073741824 + 536870912 + $(stat -c %s raw.zst) - 4))

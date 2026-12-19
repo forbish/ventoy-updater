@@ -109,8 +109,14 @@ def validate_row(name, row, preset):
         return isinstance(value, str) and re.fullmatch(pattern, value, re.ASCII)
 
     leaf = r"(?i)(?=.{1,255}\Z)[a-z0-9][a-z0-9 ._()+&\x27-]*\.(iso|img|qcow2)"
+    def valid_filename(value):
+        # Windows reserves device names even before additional suffixes.
+        return matches(value, leaf) and not re.fullmatch(
+            r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]",
+            value.partition(".")[0].rstrip(), re.IGNORECASE | re.ASCII)
+
     file = row["file"]
-    require(matches(file, leaf), "invalid file")
+    require(valid_filename(file), "invalid file")
     if preset:
         require(Path(file).suffix.lower() == Path(preset["file"]).suffix.lower(),
                 "file extension must match the preset")
@@ -141,7 +147,7 @@ def validate_row(name, row, preset):
             (row["transform"] == "qcow2" and row["folder"] == "disk"), "invalid transform")
     if "legacy" in row:
         legacy = mapping(row["legacy"], {"file", "sha"}, f"sources.{name}.legacy")
-        require(matches(legacy.get("file"), leaf), "invalid legacy file")
+        require(valid_filename(legacy.get("file")), "invalid legacy file")
         require(matches(legacy.get("sha"), rf"[0-9a-f]{{{sha // 4}}}"), "invalid legacy sha")
 
 

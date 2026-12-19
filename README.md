@@ -12,7 +12,7 @@ Keep a Ventoy USB current from a [YAML manifest](ventoy-manifest.yaml.example). 
 | Convert raw disks to QCOW2 or Windows ESD to ISO | Yes | Replay Linux outputs with a lock |
 | Initialize a USB, update Ventoy or install cron | Yes | Use Linux |
 
-**Keep the updater, manifest and lock on a trusted host.** Start with a read-only check. Use `--init --erase` only on a disk you intend to erase. Ordinary image updates leave unrelated files alone. Removing a source stops managing that image and leaves the file on the stick.
+**Use a trusted host for automated, privileged and locked runs.** Start with a read-only check. Use `--init --erase` only on a disk you intend to erase. Ordinary image updates leave unrelated files alone. Removing a source stops managing that image and leaves the file on the stick.
 
 This is an independent project. It includes no operating system images or Ventoy binaries. Obtain them under their publishers’ terms.
 
@@ -57,6 +57,31 @@ Choose one action. Put flags before both operands or after both. With two operan
 
 Use `--locked` (`-l`) with check, apply or initialization. Use `--with-bootloader` with apply or cron installation. Only `--init` accepts `--erase`. Use `--verbose` (`-V`) for progress or `--debug` (`-D`) for additional diagnostics on stderr. Use `--version` (`-v`) and `--help` (`-h`) without a manifest.
 
+### Portable Linux refresh
+
+You can carry the same Linux updater on the large exFAT partition. For a manual run, verify the files against your trusted checkout and use an ordinary user with write access to the mount and `/run/lock`. Never run a writable USB copy with sudo. Secure Boot does not authenticate scripts or manifests on the data partition.
+
+Copy the following files from the same revision to the root of the mounted data partition. Review your private manifest first. The destination filenames must match the files you want to maintain. Leave the lockfile on the host.
+
+```sh
+usb=/mnt/ventoy-usb
+mountpoint -q "$usb" || exit 1
+cp -i ventoy-updater ventoy-manifest.py sh-helpers sh-helpers.LICENSE LICENSE ventoy-manifest.yaml "$usb/"
+```
+
+Use the verified data partition ID from the Linux instructions. Running through `sh` works on a `noexec` mount. Use the same private host state directory for every run by that account.
+
+```sh
+export VENTOY_REFRESH_STATE_DIR="$HOME/.local/state/ventoy-refresh"
+mkdir -p -m 700 "$VENTOY_REFRESH_STATE_DIR"
+sh "$usb/ventoy-updater" --doctor "$usb" "$PARTUUID"
+sh "$usb/ventoy-updater" --check "$usb" "$PARTUUID"
+# After reviewing the proposed changes
+sh "$usb/ventoy-updater" --apply "$usb" "$PARTUUID"
+```
+
+When migrating from an older refresh script, resolve pending transactions first. Verify the new copy and manifest before retiring the old pair. Replace any existing scheduled invocation using [the host installation](#install-pve-cron-and-update-ventoy). Portable runs do not install cron or change the boot partition. Keep local artifacts on the host and use absolute paths in a portable manifest.
+
 ## Windows command line
 
 Use PowerShell 7.3 or later, Windows Storage cmdlets, `curl.exe` and Python 3 with PyYAML. Keep `ventoy-updater.ps1` and `ventoy-manifest.py` beside the host manifest. Pass `-Python` with the path to a virtual environment’s Python executable if needed. With uv, try `uv run --no-project --with pyyaml pwsh -NoProfile -File .\ventoy-updater.ps1 Validate`.
@@ -86,7 +111,7 @@ After reviewing the comparison, update the stick and optionally record its verif
 .\ventoy-updater.ps1 WriteLock -DriveLetter I -PartitionId $id
 ```
 
-Windows can refresh direct images from sums, sidecars, GitHub, local and pinned sources, reviewed Server Eval releases and Windows 11 in `download: iso` mode with `VENTOY_WINDOWS11_ISO`. It leaves legacy files alone. Use Linux for conversions, download resume and automatic removal of verified legacy files.
+Windows can refresh direct images from sums, sidecars, GitHub, local and pinned sources, reviewed Server Eval releases and Windows 11 in `download: iso` mode with `VENTOY_WINDOWS11_ISO`. It leaves legacy files alone. Use Linux for conversions, resume across runs and automatic removal of verified legacy files.
 
 **For Talos or Windows 11 ESD**, prepare the reference and write its lock on Linux first. Windows can then compare or replay that set. `-Reference` defaults to `VENTOY_LOCK_SOURCE` and is used only with `-Locked`. Supply a directory containing the exact converted outputs for missing or changed images.
 
@@ -98,6 +123,8 @@ Windows can refresh direct images from sums, sidecars, GitHub, local and pinned 
 ```
 
 ## Configure a manifest
+
+Use portable filenames. Windows device names such as `NUL.iso`, `COM1.img` and `AUX.backup.iso` are rejected on both platforms, including legacy names.
 
 Edit the Git-ignored `ventoy-manifest.yaml` beside the command. Each key under `sources` enables one image. Use `{}` for preset defaults. For example, this creates a mixed set with an installer and a VM disk.
 
@@ -190,9 +217,15 @@ Use a license matching the edition you install. See [Microsoft’s activation gu
 
 Both commands verify the staged file and the copy on the USB before publishing it. If the drive cannot hold both versions, the updater verifies a host backup before reclaiming the old file. Leave room on the host for the largest source, conversion work, any rollback and headroom. Allow 512 MiB of USB headroom. Linux reserves another 14 GiB for QCOW2 or 24 GiB for ESD conversion.
 
-**Linux.** Scratch defaults to `/var/tmp` and state to `/var/lib/ventoy-refresh/<PARTUUID>`. Set `TMPDIR` or `VENTOY_REFRESH_STATE_DIR` to use different host paths. Keep per-partition state private to the updater account. Retry `--apply` to process pending image recovery before publisher discovery. Preserve the evidence if the original disk, content or backup cannot be verified. Inspect unrecognized `.part` files before moving them aside.
+**Linux.** Scratch defaults to `/tmp` and state to `/var/lib/ventoy-refresh/<PARTUUID>`. Set `TMPDIR` or `VENTOY_REFRESH_STATE_DIR` to use different host paths. Keep per-partition state private to the updater account. Retry `--apply` to process pending image recovery before publisher discovery. Preserve the evidence if the original disk, content or backup cannot be verified. Inspect unrecognized `.part` files before moving them aside.
 
-By default, failed downloads are discarded. Set `VENTOY_REFRESH_RESUME=1` to retain owned, interrupted downloads in state. Retry with the same setting, source and checksum. Only missing bytes are charged against the state filesystem, plus conversion space if it also holds scratch.
+If `/tmp` is a small RAM filesystem, set `TMPDIR` to a disk-backed host directory with enough room for the download and conversion.
+
+**Retry limits on both platforms.** A growing interrupted download gets up to three range resumes in one run. A stalled transfer stops. A completed file with the wrong digest or size, a failed USB copy or a USB digest mismatch gets one fresh staging attempt after cleanup and successful recovery. Each fresh attempt uses the original approved digest. Failed safety checks and pending recovery block replacement.
+
+If an image transaction ultimately fails, check `ventoy-updater.log` at the root of the data partition. It records a UTC timestamp, filename, attempt count and reason without signed URLs. The log is best effort. Check host stderr or the cron journal for discovery errors, failed identity checks, unavailable media and detailed diagnostics. A USB log is writable by anyone with access to the stick.
+
+**Linux resume across runs.** By default, failed downloads are discarded. Set `VENTOY_REFRESH_RESUME=1` to retain owned, interrupted downloads in state. Retry with the same setting, source and checksum. Only missing bytes are charged against the state filesystem, plus conversion space if it also holds scratch.
 
 **Windows.** Keep scratch and `%LOCALAPPDATA%\ventoy-updater\state\<partition GUID>` on the host. Reconnect the same stick and run `Apply` as the original user. Recovery validates the partition GUID, disk `UniqueId` and policy before selecting a layout or contacting publishers. The drive letter and disk number may change. `Doctor` with a drive, `Check` and `WriteLock` report pending recovery. If identity is uncertain, the destination changed or the backup fails verification, preserve `pending.json` and its rollback files for inspection.
 

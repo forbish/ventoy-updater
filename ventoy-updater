@@ -1,5 +1,5 @@
 #!/bin/sh
-# Ventoy media maintenance for Linux. Run from a trusted host directory.
+# Ventoy media maintenance for Linux. Use a trusted host for privileged runs.
 # When launched explicitly under native zsh, use sh globbing and splitting.
 if [ -n "${ZSH_VERSION:-}" ] && command -v emulate >/dev/null 2>&1; then
     emulate sh
@@ -99,7 +99,9 @@ Options:
 
 Existing commands with both operands before the flags are also supported.
 Use the data partition's GPT PARTUUID for writes. Only read-only --check
-accepts a short exFAT UUID. See the README for the strict Secure Boot policy.
+accepts a short exFAT UUID. Use a trusted host for cron and locked runs.
+Scratch defaults to /tmp. Set TMPDIR for disk-backed conversion space.
+Check ventoy-updater.log on the data partition for failed image transactions.
 HELP
 
 partition_pattern='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
@@ -206,6 +208,21 @@ validate_target() {
     is_dir "$1" || fatal_arg "Mountpoint directory does not exist: $1"
     root=$(realpath -e -- "$1")
     str_ne "$root" / || fatal_arg 'The mountpoint cannot be /.'
+    # Manual, unprivileged refreshes may use a verified portable copy.
+    # Cron and boot maintenance must remain usable while the USB is unmounted.
+    if str_ne "$mode" --init; then
+        script_device=$(stat -Lc %d -- "$script_dir")
+        target_device=$(stat -Lc %d -- "$root")
+        if str_eq "$script_device" "$target_device"; then
+            case $mode in
+                --doctor|--check|--apply)
+                    if eq "$uid" 0 || is_non_empty "$bootloader" || is_true "$locked"; then
+                        fatal_error 'Use a trusted host directory for privileged or locked runs.'
+                    fi ;;
+                *) fatal_error 'Use a trusted host directory for this action.' ;;
+            esac
+        fi
+    fi
     if str_eq "$mode" --init; then
         device=$2
     elif matches_pattern "$2" "$partition_pattern"; then
@@ -451,7 +468,7 @@ EOF
         command_exists "$node" ||
             fatal_error "Initialization requires $node (the parted and dosfstools packages on Debian/PVE)."
     done
-    workspace=$(mktemp -d -- "${TMPDIR:-/var/tmp}/ventoy-init.XXXXXXXX")
+    workspace=$(mktemp -d -- "${TMPDIR:-/tmp}/ventoy-init.XXXXXXXX")
     trap 'rm -rf -- "$workspace"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
@@ -563,7 +580,7 @@ EOF
            str_eq "$(blkid -p -s PART_ENTRY_UUID -o value -- "$efi")" "$efi_partition" &&
            str_eq "$(blkid -p -s UUID -o value -- "$data")" "$media_uuid"
     )
-    workspace=$(mktemp -d -- "${TMPDIR:-/var/tmp}/ventoy-boot.XXXXXXXX") || exit 1
+    workspace=$(mktemp -d -- "${TMPDIR:-/tmp}/ventoy-boot.XXXXXXXX") || exit 1
     # Called indirectly by the EXIT trap to restore the mount state and retain
     # recovery evidence after a failed or interrupted update.
     # shellcheck disable=SC2317,SC2329
@@ -746,7 +763,7 @@ resolve_windows_esd() (
         error 'Windows ESD discovery requires bsdtar, python3, and openssl.'
         exit 1
     fi
-    workspace=$(mktemp -d -- "${TMPDIR:-/var/tmp}/ventoy-mct.XXXXXXXX") || exit 1
+    workspace=$(mktemp -d -- "${TMPDIR:-/tmp}/ventoy-mct.XXXXXXXX") || exit 1
     trap 'rm -f -- "$workspace/products.xml" "$workspace/products.cab" "$workspace/microsoft-root.crt" "$workspace/microsoft-root.pem"; rmdir -- "$workspace"' EXIT
     fetch --max-time 20 --max-filesize 16384 --output "$workspace/microsoft-root.crt" \
         'https://www.microsoft.com/pki/certs/MicRooCerAut2011_2011_03_22.crt' || exit 1
@@ -1110,7 +1127,7 @@ assert_image_destination() (
 
 # Validate the partial against URL, length, algorithm, digest and inode.
 # $6 identifies conversion storage. The apply_image trap reads resume_owned and keep_partial.
-resume_download() {
+prepare_resume() {
     source=$1 url=$2 bytes=$3 algorithm=$4 checksum=$5
     resume_marker=$source.owner
     if [ ! -e "$source" ] && [ ! -L "$source" ] && [ ! -e "$resume_marker" ] && [ ! -L "$resume_marker" ]; then
@@ -1139,17 +1156,29 @@ resume_download() {
         error "Insufficient space in resume directory $state_dir."
         exit 1
     fi
-    if lt "$actual" "$bytes"; then
-        if ! fetch_verified_source --retry 0 --max-time 7200 --max-filesize "$bytes" --continue-at - --output "$source" "$url"; then
-            actual=$(stat -c %s -- "$source")
-            if gt "$actual" 0 && le "$actual" "$bytes"; then
-                keep_partial=true
-                warn "Download interrupted. Kept owned partial: $source"
-            fi
-            exit 1
-        fi
-    fi
 }
+
+# Resume only a growing host file, within this invocation. Even if the
+# transport reports an error at EOF, stage_source must verify the full SHA.
+download_source() (
+    url=$1 bytes=$2 source=$3
+    before=$(stat -c %s -- "$source") || return 1
+    resumes=0
+    while lt "$before" "$bytes"; do
+        fetch_verified_source --retry 0 --max-time 7200 --max-filesize "$bytes" \
+            --continue-at - --output "$source" "$url" || :
+        after=$(stat -c %s -- "$source") || return 1
+        if ge "$after" "$bytes"; then return 0; fi
+        if le "$after" "$before" || ge "$resumes" 3; then
+            error "Download stopped at $after of $bytes bytes after $resumes resumes."
+            return 1
+        fi
+        resumes=$((resumes + 1))
+        warn "Resuming at $after of $bytes bytes ($resumes/3)."
+        before=$after
+    done
+    return 0
+)
 
 # Set source to a host copy or download and verify it before any conversion.
 stage_source() {
@@ -1157,14 +1186,24 @@ stage_source() {
     source=$workspace/source.part
     if { str_eq "$url" 'local-win11' || str_eq "$url" 'local-artifact'; }; then
         cp -- "$local_file" "$source"
-    elif str_eq "${VENTOY_REFRESH_RESUME:-0}" 1; then
-        source=$backup.download.part
-        resume_download "$source" "$url" "$bytes" "$algorithm" "$checksum" "$workspace"
     else
-        fetch_verified_source --max-time 7200 --max-filesize "$bytes" --output "$source" "$url"
+        if str_eq "${VENTOY_REFRESH_RESUME:-0}" 1; then
+            source=$backup.download.part
+            prepare_resume "$source" "$url" "$bytes" "$algorithm" "$checksum" "$workspace"
+        else
+            : > "$source"
+        fi
+        if ! download_source "$url" "$bytes" "$source"; then
+            if is_non_empty "$resume_owned" && [ -s "$source" ]; then
+                keep_partial=true
+                warn "Download interrupted. Kept owned partial: $source"
+            fi
+            exit 77
+        fi
     fi
     if str_ne "$(stat -c %s -- "$source")" "$bytes" || ! matches_hash "$algorithm" "$checksum" "$source"; then
-        fatal_error 'Publisher checksum or size verification failed.'
+        error 'Publisher checksum or size verification failed.'
+        exit 76
     fi
 }
 
@@ -1240,9 +1279,9 @@ publish_image() (
     mkdir -p -- "$(dirname -- "$target")"
     partial=$(reserve_partial "$target" "$backup")
     assert_media
-    cat -- "$image" > "$partial"
-    matches_hash "$algorithm" "$new_hash" "$partial"
-    sync -f "$partial"
+    cat -- "$image" > "$partial" || exit 74
+    sync -f "$partial" || exit 74
+    matches_hash "$algorithm" "$new_hash" "$partial" || exit 75
     assert_media
     mv -fT -- "$partial" "$target"
     sync -f "$target"
@@ -1264,7 +1303,7 @@ apply_image() (
     target=$6 legacy=$7 legacy_checksum=$8 backup=$9 local_file=${10} locked_source=${11}
     resume_owned='' keep_partial=false resume_marker=''
     marker_tmp=$backup.owner.new publish_tmp=$backup.publish.new
-    staging=$(realpath -e -- "${TMPDIR:-/var/tmp}")
+    staging=$(realpath -e -- "${TMPDIR:-/tmp}")
     str_ne "$(stat -Lc %d -- "$staging")" "$(stat -c %d -- "$root")" ||
         fatal_error 'Host scratch space must be outside the USB.'
     conversion_bytes=$(conversion_space "$transform")
@@ -1321,6 +1360,45 @@ apply_image() (
     fi
     remove_verified_legacy "$target" "$legacy" "$algorithm" "$legacy_checksum"
     recover_rollback "$target" "$legacy" "$backup"
+)
+
+# Append only a sanitized summary, never a download URL or command output.
+# A missing or changed USB must not redirect a diagnostic onto the host.
+log_image_failure() (
+    assert_media || return 1
+    logfile=$root/ventoy-updater.log
+    [ ! -L "$logfile" ] && { [ ! -e "$logfile" ] || is_file "$logfile"; } || return 1
+    printf '%s image="%s" attempts=%s status=%s reason="%s"\n' \
+        "$(date -u +%FT%TZ)" "${1##*/}" "$2" "$3" "$4" >> "$logfile" &&
+        sync -f "$logfile"
+)
+
+# Retry only transfer integrity failures after the transaction trap has
+# completed cleanup and rollback. A stalled transfer has its own resume budget.
+apply_with_retry() (
+    for attempt in 1 2; do
+        # An if/|| around the worker would disable errexit in nested functions.
+        set +e
+        ( set -e; apply_image "$@" )
+        result=$?
+        set -e
+        case $result in
+            0) return 0 ;;
+            74) reason='USB copy or flush failed' ;;
+            75) reason='USB checksum mismatch' ;;
+            76) reason='publisher checksum or size mismatch' ;;
+            77) reason='download stalled or resume limit reached'; break ;;
+            *) reason='image transaction failed, see host diagnostics'; break ;;
+        esac
+        if eq "$attempt" 1; then
+            warn "$6: $reason. Retrying once."
+            assert_media
+        fi
+    done
+    error "$6: $reason."
+    log_image_failure "$6" "$attempt" "$result" "$reason" ||
+        warn 'Could not record the failure on the expected USB.'
+    exit "$result"
 )
 
 # Find a matching artifact in the trusted reference tree for exact replay.
@@ -1659,7 +1737,7 @@ EOF
         ')
     fi
     matches_pattern "$bytes" '^[1-9][0-9]{0,11}$' || { error "Unknown image size for $name."; return 1; }
-    apply_image "$url" "$bytes" "$algorithm" "$checksum" "$transform" "$target" "$legacy" "$legacy_checksum" "$backup" "$local_file" "$lock_source"
+    apply_with_retry "$url" "$bytes" "$algorithm" "$checksum" "$transform" "$target" "$legacy" "$legacy_checksum" "$backup" "$local_file" "$lock_source"
     printf 'Updated: %s (%s)\n' "$target" "$name"
 }
 
@@ -1748,7 +1826,7 @@ doctor() (
         live_requirements "$media_rows" "$@" || failed=1
     fi
     if [ ! -w '/run/lock' ]; then error "Cannot create refresh locks in /run/lock."; failed=1; fi
-    scratch=${TMPDIR:-/var/tmp}
+    scratch=${TMPDIR:-/tmp}
     doctor_space "$scratch" "$((536870912 + largest + extra))" || failed=1
     state_parent=${VENTOY_REFRESH_STATE_DIR:-/var/lib/ventoy-refresh}
     if is_non_empty "$partition"; then
@@ -1765,7 +1843,7 @@ doctor() (
     state_parent=$(existing_directory "$state_parent")
     doctor_space "$state_parent" 536870912 || failed=1
     if is_non_empty "$partition"; then
-        for host_dir in "$scratch" "$state_parent" "$script_dir"; do
+        for host_dir in "$scratch" "$state_parent"; do
             if str_eq "$(stat -Lc %d -- "$host_dir")" "$(stat -Lc %d -- "$root")"; then
                 error "Expected host storage outside the USB: $host_dir"
                 failed=1
@@ -1840,11 +1918,6 @@ load_config() {
         config=$(read_manifest)
         rows=$(manifest_rows "$config")
         manifest_fingerprint=$(printf '%s\n' "$config" | jq -er '."manifest-sha256"')
-        # With --init the empty mountpoint still belongs to the host filesystem.
-        if { str_ne "$mode" '--init' && { is_true "$locked" || str_eq "$mode" '--write-lock'; }; }; then
-            str_ne "$(stat -Lc %d -- "$script_dir")" "$(stat -Lc %d -- "$root")" ||
-                fatal_error "Use a trusted host directory for the lockfile."
-        fi
         if is_true "$locked"; then lock=$(read_lock); fi
         layout_mode=$(printf '%s\n' "$config" | jq -r 'if any(.images[]; .file | ascii_downcase | endswith(".iso") | not) then "split" else "flat" end')
     fi
