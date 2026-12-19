@@ -6,7 +6,7 @@ lab=$(mktemp -d /var/tmp/ventoy-test.XXXXXXXX)
 trap 'rm -rf -- "$lab"' EXIT
 media=$(mktemp -d /dev/shm/ventoy-test.XXXXXXXX)
 trap 'rm -rf -- "$lab" "$media"' EXIT
-cp sh-helpers ventoy-manifest.py ventoy-updater ventoy-manifest.yaml.example "$lab"
+cp sh-helpers ventoy-manifest.py ventoy-updater ventoy-provision ventoy-manifest.yaml.example "$lab"
 cd "$lab"
 mkdir bin "$media/ventoy" scratch
 # Capture the host tools before installing test doubles (/bin on Alpine).
@@ -71,6 +71,7 @@ cat >bin/udevadm <<'EOF'
 echo "$*"
 EOF
 sed '/^main /,$d' ventoy-updater >probe
+sed '/^# shellcheck source=ventoy-updater/,$d' ventoy-provision >>probe
 cat >>probe <<'EOF'
 (
     lock_disk coordination/disk
@@ -100,9 +101,20 @@ invalid() {
     if [ "$status" != 2 ]; then cat failure.log >&2; echo "Expected usage error for $*" >&2; exit 1; fi
 }
 (cd / && cli -h) >help.txt
-for action in validate doctor check apply init write-lock check-ventoy update-ventoy install-cron locked erase with-bootloader; do
+# Keep first-use help short. Advanced operations stay in the reference.
+test "$(wc -l <help.txt)" -le 16
+for action in update install dry-run verbose debug version help; do
     grep -qw -- "--$action" help.txt
 done
+if grep -Eq -- '--(apply|validate|init|erase|doctor|locked|check|with-bootloader)' help.txt; then exit 1; fi
+run_script "$lab/ventoy-provision" --help | grep -q -- '--erase'
+invalid --init "$media" "$id"
+invalid --update --erase "$media" "$id"
+invalid -u -i
+invalid -n -i
+invalid --update -u
+invalid --dry-run --apply
+invalid -u --locked
 cli --help >result.log
 cmp help.txt - <result.log
 cli --version >result.log
@@ -165,6 +177,65 @@ local_manifest() {
     printf "version: 2\nsources:\n  test: {provider: local, path: image, file: test.iso, approved-sha256: '%s'}\n" "$(fixture_hash image)" >"$manifest"
 }
 local_manifest
+# Discovery ignores internal disks and refuses ambiguity before writing.
+cat >bin/lsblk <<'EOF'
+#!/bin/sh
+cat "$lab/inventory"
+EOF
+chmod +x bin/lsblk
+inventory() {
+    jq -n --arg path "$media" --arg id "$id" --argjson count "$1" '
+        def disk($bus; $path): {type:"disk",tran:$bus,pttype:"gpt",children:[
+            {type:"part",fstype:"exfat",mountpoint:$path,partuuid:$id},
+            {type:"part",fstype:"vfat",label:"VTOYEFI"}]};
+        {blockdevices: ([disk("sata"; "/")] + [range($count) | disk("usb"; if .==0 then $path else "/tmp" end)])}
+    ' > inventory
+}
+inventory 0
+reject cli -u
+grep -q 'No mounted' failure.log
+inventory 2
+reject cli --update
+grep -q 'Several Ventoy' failure.log
+inventory 1
+# Exercise privileged routing without permitting disk or scheduler operations.
+# Expand mode and uid inside the test shell only.
+# shellcheck disable=SC2016
+sed -e '/^main /,$d' -e '/^    parse_cli /a\
+    if [ "$mode" = --apply ]; then uid=$(id -u); fi' ventoy-updater >route
+cat >>route <<'EOF'
+uid=0
+# Host-only utilities are intentionally unavailable inside some CI containers.
+lsblk() { "$lab/bin/lsblk"; }
+blockdev() { exit 1; }
+blkid() { exit 1; }
+update_ventoy() { echo "$1" >>"$lab/routes"; }
+install_cron() {
+    test "$routine" = true
+    test "$bootloader" = --with-bootloader
+    echo install >>"$lab/routes"
+}
+main "$@"
+EOF
+chmod +x route
+run_script "$lab/route" -u -n
+test ! -e "$media/test.iso"
+run_script "$lab/route" -i
+run_script "$lab/route" --update
+cmp image "$media/test.iso"
+printf '%s\n' --check-ventoy install --update-ventoy | cmp - routes
+rm "$media/test.iso" route routes
+if [ "$(id -u)" != 0 ]; then
+    cli --update --dry-run
+    cli -n
+    test ! -e "$media/test.iso"
+    cli -u
+    cmp image "$media/test.iso"
+    rm "$media/test.iso"
+    reject cli -i
+    grep -q 'trusted host' failure.log
+fi
+inventory 2
 # Reproduce a portable install on noexec media. Use the same trusted
 # fixture bytes for a manual run. Scheduling and locks must stay off USB.
 mkdir "$media/portable"
@@ -172,7 +243,7 @@ cp ventoy-updater ventoy-manifest.py sh-helpers "$manifest" image "$media/portab
 portable() { sh "$media/portable/ventoy-updater" "$media" "$id" "$@"; }
 if [ "$(id -u)" != 0 ]; then
     portable --doctor
-    portable --apply
+    sh "$media/portable/ventoy-updater" --update
     cmp image "$media/test.iso"
     rm "$media/test.iso"
 else
@@ -183,6 +254,7 @@ reject portable --write-lock
 reject portable --apply --with-bootloader
 reject portable --check --locked
 rm -rf "$media/portable"
+rm bin/lsblk inventory
 cli --check "$media" ABCD-1234
 # Matching artifact bytes alone never authorize moving a legacy file.
 cp image "$media/old.iso"
@@ -381,10 +453,10 @@ printf 'version: 2\nsources:\n  talos-amd64: {file: Test.qcow2}\n' >"$manifest"
 mkdir limited empty
 # posh uses external printf even when the harness has a shell builtin.
 ln -s /usr/bin/printf limited/printf
-for tool in id stat dirname realpath tr grep sed cut awk cat date python3 jq sha256sum sha512sum curl findmnt flock df sync mktemp sort cmp zstd sh readlink wc head tail; do
+for tool in id uname stat dirname realpath tr grep sed cut awk cat date python3 jq sha256sum sha512sum curl findmnt flock df sync mktemp sort cmp zstd sh readlink wc head tail; do
     ln -s "$(command -v "$tool")" "limited/$tool"
 done
-PATH=$lab/limited reject cli --init --erase "$lab/empty" "$lab/no-device"
+PATH=$lab/limited reject run_script "$lab/ventoy-provision" --erase "$lab/empty" "$lab/no-device"
 grep -F 'Missing command: qemu-img' failure.log
 # Check the production space guard without requiring a large CI filesystem.
 # Only this 8 KiB conversion uses the synthetic scratch-space report.
@@ -486,7 +558,7 @@ unset VENTOY_REFRESH_RESUME
 qemu-img check -q -f qcow2 "$target"
 run --write-lock
 cp "$target" .
-VENTOY_LOCK_SOURCE=$lab PATH=$lab/limited reject cli --init --locked --erase "$lab/empty" "$lab/no-device"
+VENTOY_LOCK_SOURCE=$lab PATH=$lab/limited reject run_script "$lab/ventoy-provision" --locked --erase "$lab/empty" "$lab/no-device"
 grep -F 'Media preflight passed' failure.log
 forge
 VENTOY_LOCK_SOURCE=$lab run --apply --locked

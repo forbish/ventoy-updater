@@ -3,3 +3,4 @@
 *.yml text eol=lf
 sh-helpers text eol=lf
 ventoy-updater text eol=lf
+ventoy-provision text eol=lf

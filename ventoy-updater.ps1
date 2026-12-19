@@ -1,14 +1,19 @@
 <#
 .SYNOPSIS
-Compare or refresh managed images on an existing Ventoy data partition.
+Update images on one Ventoy USB from a trusted Windows host.
 .DESCRIPTION
-Keep this command, ventoy-manifest.py and the manifest on a trusted host.
-Check is read-only. Apply stages and verifies one image at a time. Use
-Locked with Reference for exact copies of Linux-converted images. To
-recover a pending transaction, reconnect the original USB and run Apply
-as the same user. Never run this script from the target partition.
-Downloads can resume three times while growing. A verification failure
-allows one fresh attempt. Check ventoy-updater.log on the data partition.
+Use -Update -DryRun to preview or -Update to refresh. The updater checks
+the manifest and the drive before writing. For Ventoy itself use Linux.
+.PARAMETER Update
+Refresh images on a mounted Ventoy USB.
+.PARAMETER DryRun
+Preview changes without writing to the drive.
+.PARAMETER Install
+Schedule weekly image updates with Task Scheduler.
+.PARAMETER Version
+Show the version.
+.PARAMETER Help
+Show common commands.
 .PARAMETER Action
 Validate checks the YAML. Doctor checks host requirements and optionally
 the USB. Check compares images. Apply refreshes the partition. WriteLock
@@ -26,18 +31,21 @@ VENTOY_LOCK_SOURCE. Ignored during live refresh.
 .PARAMETER Python
 Python executable with PyYAML available in isolated mode. Defaults to python.
 .EXAMPLE
-.\ventoy-updater.ps1 Validate
+.\ventoy-updater.ps1 -Update -DryRun
 .EXAMPLE
-.\ventoy-updater.ps1 Doctor -Locked
+.\ventoy-updater.ps1 -Update
 .EXAMPLE
-.\ventoy-updater.ps1 Check -DriveLetter I -PartitionId $id -Locked
-.EXAMPLE
-.\ventoy-updater.ps1 Apply -DriveLetter I -PartitionId $id -Locked -Reference G:\Images
+.\ventoy-updater.ps1 -Install
 #>
 
 #requires -Version 7.3
 [CmdletBinding()]
 param(
+    [Alias('u')][switch]$Update,
+    [Alias('n')][switch]$DryRun,
+    [Alias('i')][switch]$Install,
+    [switch]$Version,
+    [Alias('h')][switch]$Help,
     [Parameter(Position=0)]
     [ValidateSet('Validate','Doctor','Check','Apply','WriteLock')]
     [string]$Action = 'Check',
@@ -474,26 +482,87 @@ function Invoke-VentoyPlan($Config, $Media, $Mode, $Directory, $Lock, $Reference
     }
 }
 
+# Match mounted USB data volumes with a Ventoy EFI sibling. A scheduled
+# run follows the partition GUID even when Windows reassigns drive letters.
+function Find-VentoyPartition([string]$Letter, [guid]$Expected) {
+    $candidates = @(foreach ($part in Get-Partition) {
+        if (!$part.DriveLetter -or $part.PartitionNumber -ne 1 -or !$part.Guid) { continue }
+        if ($Letter -and $part.DriveLetter -ne $Letter) { continue }
+        if ($Expected -ne [guid]::Empty -and [guid]$part.Guid -ne $Expected) { continue }
+        $disk = Get-Disk -Number $part.DiskNumber
+        if ($disk.BusType -ne 'USB' -or $disk.PartitionStyle -ne 'GPT' -or $disk.IsBoot -or $disk.IsSystem) { continue }
+        if ((Get-Volume -DriveLetter $part.DriveLetter).FileSystem -ne 'exFAT') { continue }
+        $efi = Get-Partition -DiskNumber $part.DiskNumber -PartitionNumber 2 -ErrorAction SilentlyContinue
+        if (!$efi) { continue }
+        $volume = Get-Volume -Partition $efi -ErrorAction SilentlyContinue
+        if ($volume -and $volume.FileSystemLabel -eq 'VTOYEFI') { $part }
+    })
+    if (!$candidates.Count) { throw 'No matching mounted Ventoy USB found.' }
+    if ($candidates.Count -ne 1) { throw 'Several Ventoy sticks found. Supply -DriveLetter or -PartitionId.' }
+    $candidates[0]
+}
+
+# Keep the scheduled command under the signed-in account and pin its partition.
+function Install-VentoySchedule($Media, $Interpreter) {
+    $name = "ventoy-refresh-$($Media.Id)"
+    $marker = "Managed by ventoy-updater for $($Media.Id)"
+    $existing = Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -eq $name
+    if ($existing -and $existing.Description -cne $marker) { throw "Unrecognized task $name." }
+    $exe = (Get-Command $Interpreter -CommandType Application -ErrorAction Stop)[0].Source
+    $arguments = '-NoProfile -NonInteractive -File "{0}" -Update -PartitionId {1} -Python "{2}"' -f $PSCommandPath,$Media.Id,$exe
+    $job = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'pwsh.exe') -Argument $arguments
+    $when = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At '03:25'
+    $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $owner = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
+    $null = Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $job -Trigger $when -Principal $owner -Description $marker -Force:([bool]$existing)
+    "Scheduled $name on Sundays at 03:25 while signed in."
+}
+
 # Serialize runs per partition and keep all trusted inputs and scratch on the host.
 function Invoke-VentoyUpdater {
     $ErrorActionPreference = 'Stop'
     Set-StrictMode -Version Latest
+    if ($Help) {
+        return 'ventoy-updater.ps1 -Update [-DryRun] [-DriveLetter X]
+ventoy-updater.ps1 -Install [-DriveLetter X]
+
+  -u  -Update   Refresh managed images
+  -n  -DryRun   Preview changes
+  -i  -Install  Schedule weekly image updates
+  -Verbose  -Debug  -Version  -Help'
+    }
+    if ($Version) { return 'forbish/ventoy-updater v0.1.0-dev' }
+    $routine = $Update -or $DryRun -or $Install
+    if ($routine) {
+        if ($legacyAction -or ($Install -and ($Update -or $DryRun -or $Locked))) {
+            throw 'Choose -Update [-DryRun] or -Install.'
+        }
+        $Action = if ($DryRun) { 'Check' } else { 'Apply' }
+    }
     if ($Locked -and $Action -eq 'WriteLock') { throw 'WriteLock requires live sources.' }
     $config = Read-VentoyManifest $PSScriptRoot $Python
     $lock = if ($Locked) { Read-VentoyLock $config (Join-Path $PSScriptRoot 'ventoy-manifest.lock.json') }
     if ($Action -eq 'Validate') { return "Valid manifest ($($config.images.Count) images)." }
     if (!$IsWindows) { throw 'Use the POSIX command on Linux.' }
-    if ($Action -eq 'Doctor') {
+    if ($routine -or $Action -eq 'Doctor') {
         foreach ($tool in 'Get-Partition','Get-Volume','Get-Disk','curl.exe') { $null = Get-Command $tool }
         if (!$Locked) {
             foreach ($row in $config.images) {
-                if ($row.transform -ne 'none' -or $row['download'] -eq 'esd') { throw "Use -Locked for $($row.file)." }
+                if ($row.transform -ne 'none' -or $row['download'] -eq 'esd') { throw "Use Linux to convert $($row.file), or run -Update -Locked with a prepared reference." }
                 if ($row.provider -eq 'local' -and !(Test-VentoyImage ([IO.Path]::GetFullPath($row.selector,$PSScriptRoot)) @{
                     sha=256; bytes=0; checksum=$row.approved_sha256
                 })) { throw "Bad local image for $($row.file)" }
             }
         }
-        if (!$DriveLetter -and !$PartitionId) { return 'Host checks passed.' }
+        if (!$routine -and !$DriveLetter -and !$PartitionId) { return 'Host checks passed.' }
+        if ($routine) {
+            $expected = if ($PartitionId) { $PartitionId } else { [guid]::Empty }
+            $selected = Find-VentoyPartition $DriveLetter $expected
+            $DriveLetter = $selected.DriveLetter
+            $PartitionId = [guid]$selected.Guid
+            Write-Verbose "Selected drive $DriveLetter for $PartitionId"
+            Write-Debug "Operation $Action, manifest contains $($config.images.Count) images"
+        }
     }
     if (!$DriveLetter -or !$PartitionId -or $PartitionId -eq [guid]::Empty) { throw 'Supply -DriveLetter and -PartitionId.' }
     $media = @{Root=($DriveLetter + ':\'); Letter=$DriveLetter; Id=$PartitionId}
@@ -508,9 +577,16 @@ function Invoke-VentoyUpdater {
             $media.Identity = Get-VentoyIdentity $media
             Assert-VentoyMedia $media
             if ($Action -eq 'Doctor') { Repair-VentoyTransaction $media $Action; return 'Host and media checks passed.' }
+            if ($Install) {
+                Repair-VentoyTransaction $media Check
+                return Install-VentoySchedule $media $Python
+            }
             Invoke-VentoyPlan $config $media $Action $PSScriptRoot $lock $Reference
         } finally { $mutex.ReleaseMutex() }
     } finally { $mutex.Dispose() }
 }
 
-if ($MyInvocation.InvocationName -ne '.') { Invoke-VentoyUpdater }
+if ($MyInvocation.InvocationName -ne '.') {
+    $legacyAction = $PSBoundParameters.ContainsKey('Action')
+    Invoke-VentoyUpdater
+}

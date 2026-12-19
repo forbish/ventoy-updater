@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $project = Split-Path $PSScriptRoot
 $help = Get-Help (Join-Path $project 'ventoy-updater.ps1') -Full
-foreach ($parameter in 'Action','DriveLetter','PartitionId','Locked','Reference','Python') {
+foreach ($parameter in 'Update','DryRun','Install','Help','Version','Action','DriveLetter','PartitionId','Locked','Reference','Python') {
     if ($parameter -notin $help.parameters.parameter.name) { throw "Missing help for $parameter" }
 }
 . (Join-Path $project 'ventoy-updater.ps1')
@@ -25,9 +25,75 @@ try {
     $id = [guid]::NewGuid()
     $diskNumber = 7
     $serial = 'first'
+    # Discover only GPT USBs with a matching EFI sibling and reject ambiguity.
+    & {
+        $two = [guid]::NewGuid()
+        function Get-Partition {
+            param($DiskNumber,$PartitionNumber)
+            if ($PartitionNumber -eq 2) { return @{DiskNumber=$DiskNumber} }
+            @{DriveLetter='Z';Guid=[guid]::NewGuid();DiskNumber=9;PartitionNumber=1}
+            @{DriveLetter='X';Guid=$id;DiskNumber=7;PartitionNumber=1}
+            @{DriveLetter='Y';Guid=$two;DiskNumber=8;PartitionNumber=1}
+        }
+        function Get-Volume {
+            param($DriveLetter,$Partition)
+            if ($Partition -and $Partition.DiskNumber -eq 9) { return }
+            if ($DriveLetter) { return @{FileSystem='exFAT'} }
+            @{FileSystemLabel='VTOYEFI'}
+        }
+        Assert-Rejected { Find-VentoyPartition Z ([guid]::Empty) } 'No matching'
+        Assert-Rejected { Find-VentoyPartition '' ([guid]::Empty) } 'Several'
+        Assert-Rejected { Find-VentoyPartition X $two } 'No matching'
+        if ((Find-VentoyPartition '' $two).DriveLetter -ne 'Y') { throw 'Wrong scheduled target.' }
+        if ((Find-VentoyPartition X ([guid]::Empty)).Guid -ne $id) { throw 'Wrong letter.' }
+        if ($IsWindows) {
+            # Exercise the public switches through PowerShell's parameter binder.
+            $cli = Join-Path $project 'ventoy-updater.ps1'
+            function Invoke-MockedCommand {
+                . $cli @args
+                $legacyAction = $false
+                function Read-VentoyManifest { @{images=@()} }
+                function Read-VentoyLock { @{version=1} }
+                function Get-VentoyIdentity { @{DiskId='fixture'} }
+                function Assert-VentoyMedia { }
+                function Repair-VentoyTransaction { }
+                function Invoke-VentoyPlan { "$($args[2]) $($args[1].Letter)" }
+                function Install-VentoySchedule { "Install $($args[0].Id)" }
+                Invoke-VentoyUpdater
+            }
+            if ((Invoke-MockedCommand -u -n -DriveLetter X) -ne 'Check X') { throw 'Preview dispatch failed.' }
+            if ((Invoke-MockedCommand -Update -PartitionId $two) -ne 'Apply Y') { throw 'Update dispatch failed.' }
+            if ((Invoke-MockedCommand -Update -Locked -DriveLetter X) -ne 'Apply X') { throw 'Replay dispatch failed.' }
+            if ((Invoke-MockedCommand -i -DriveLetter X) -ne "Install $id") { throw 'Install dispatch failed.' }
+            Assert-Rejected { Invoke-MockedCommand -Update -Install } 'Choose'
+            Assert-Rejected { Invoke-MockedCommand -Install -Locked } 'Choose'
+        }
+    }
     $space = 1GB
     $media = @{Id=$id; Letter='X'; State=(Join-Path $lab 'state'); Root=(Join-Path $lab 'media')}
     $media.Identity = Get-VentoyIdentity $media
+    if ($IsWindows) {
+        # No Task Scheduler writes. Inspect the registered argument list.
+        & {
+            function Get-ScheduledTask { }
+            function New-ScheduledTaskAction { param($Execute,$Argument) $Argument }
+            function New-ScheduledTaskTrigger { 'weekly' }
+            function New-ScheduledTaskPrincipal { 'account' }
+            function Register-ScheduledTask {
+                param($TaskName,$TaskPath,$Action,$Trigger,$Principal,$Description,[switch]$Force)
+                if ($Force -or $TaskName -ne "ventoy-refresh-$id" -or
+                    !$Action.Contains("-Update -PartitionId $id ") -or $Action.Contains('-DriveLetter')) {
+                    throw 'Wrong scheduled identity.'
+                }
+                $seen.Add($Action)
+            }
+            $seen = [Collections.Generic.List[string]]::new()
+            $null = Install-VentoySchedule $media python
+            if ($seen.Count -ne 1) { throw 'Expected one registration.' }
+            function Get-ScheduledTask { @{TaskName="ventoy-refresh-$id";Description='other'} }
+            Assert-Rejected { Install-VentoySchedule $media python } 'Unrecognized task'
+        }
+    }
     $policy = Join-Path $media.Root 'ventoy/ventoy.json'
     [void][IO.Directory]::CreateDirectory((Split-Path $policy))
     [IO.File]::WriteAllText($policy,'{"control":[{"VTOY_SECURE_BOOT_POLICY":"1"}]}')
