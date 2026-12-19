@@ -3,6 +3,8 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $project = Split-Path $PSScriptRoot
+$command = Join-Path $project 'ventoy-updater.ps1'
+if ((& $command) -cne (& $command -Help)) { throw 'Expected short help without arguments.' }
 $help = Get-Help (Join-Path $project 'ventoy-updater.ps1') -Full
 foreach ($parameter in 'Update','DryRun','Install','Help','Version','Action','DriveLetter','PartitionId','Locked','Reference','Python') {
     if ($parameter -notin $help.parameters.parameter.name) { throw "Missing help for $parameter" }

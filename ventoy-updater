@@ -172,6 +172,7 @@ validate_options() {
 
 # Accept options first or after the two operands used by earlier cron entries.
 parse_cli() {
+    if eq "$#" 0; then set -- --help; fi
     legacy_order=false
     if ge "$#" 2 && ! startswith - "$1" && ! startswith - "$2"; then
         legacy_order=true
@@ -213,7 +214,10 @@ parse_cli() {
             check_tools lsblk jq || exit 1
         fi
         selection=$(discover_target) || exit 1
-        set -- "${selection#*"$tab"}" "${selection%%"$tab"*}"
+        IFS="$tab" read -r selected_id selected_mount <<EOF
+$selection
+EOF
+        set -- "$selected_mount" "$selected_id"
     fi
     validate_target ${1+"$@"}
 }

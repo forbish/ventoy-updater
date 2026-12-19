@@ -587,6 +587,7 @@ ventoy-updater.ps1 -Install [-DriveLetter X]
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
+    if (!$PSBoundParameters.Count) { $Help = $true }
     $legacyAction = $PSBoundParameters.ContainsKey('Action')
     Invoke-VentoyUpdater
 }

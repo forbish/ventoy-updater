@@ -115,6 +115,8 @@ invalid -n -i
 invalid --update -u
 invalid --dry-run --apply
 invalid -u --locked
+cli >result.log
+cmp help.txt - <result.log
 cli --help >result.log
 cmp help.txt - <result.log
 cli --version >result.log
@@ -124,7 +126,7 @@ mv sh-helpers hidden
 reject cli --help
 grep -q 'readable sh-helpers' failure.log
 mv hidden sh-helpers
-invalid
+invalid --check
 invalid --unknown
 invalid --check "$media" "$id
 trailing"
