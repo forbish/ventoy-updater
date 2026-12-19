@@ -7,6 +7,8 @@ Check is read-only. Apply stages and verifies one image at a time. Use
 Locked with Reference for exact copies of Linux-converted images. To
 recover a pending transaction, reconnect the original USB and run Apply
 as the same user. Never run this script from the target partition.
+Downloads can resume three times while growing. A verification failure
+allows one fresh attempt. Check ventoy-updater.log on the data partition.
 .PARAMETER Action
 Validate checks the YAML. Doctor checks host requirements and optionally
 the USB. Check compares images. Apply refreshes the partition. WriteLock
@@ -243,7 +245,32 @@ function Save-VentoyImage($Plan, $Directory, $ReferenceRoot, $Stage) {
     $limit = [IO.DriveInfo]::new($Stage).AvailableFreeSpace - 512MB
     if ($limit -le 0 -or $entry.bytes -gt $limit) { throw 'Insufficient host space.' }
     if ($entry.bytes) { $limit = $entry.bytes }
-    $null = Invoke-VentoyFetch --max-filesize $limit --output $Stage $entry.url
+    Receive-VentoyImage $entry $Stage $limit
+}
+
+# Retry interrupted transfers only when curl appended data. The caller always
+# verifies the complete SHA, including a disconnect after the last byte.
+function Receive-VentoyImage($Entry, $Stage, $Limit) {
+    $before = 0
+    for ($resume = 0; $resume -le 3; $resume++) {
+        try {
+            $null = Invoke-VentoyFetch --retry 0 --max-time 7200 --max-filesize $Limit --continue-at - --output $Stage $Entry.url
+            return
+        } catch {
+            if (![IO.File]::Exists($Stage)) { throw }
+            $after = [IO.FileInfo]::new($Stage).Length
+            if ($Entry.bytes -and $after -eq $Entry.bytes) { return }
+            if ($after -le $before -or $resume -eq 3 -or $after -ge $Limit) { throw }
+            $before = $after
+        }
+    }
+}
+
+# Only verification failures and failed USB writes allow a fresh transaction.
+function Stop-VentoyTransfer($Reason) {
+    $failure = [IO.IOException]::new($Reason)
+    $failure.Data['VentoyRetry'] = $true
+    throw $failure
 }
 
 # Use exclusive creation and flush before validating either a host or USB copy.
@@ -336,7 +363,7 @@ function Publish-VentoyImage($Media, $Plan, $Stage) {
     $target = $Plan.Target
     $entry = $Plan.Entry
     $old = $null
-    if (!(Test-VentoyImage $Stage $entry)) { throw "Source verification failed for $target" }
+    if (!(Test-VentoyImage $Stage $entry)) { Stop-VentoyTransfer 'Source verification failed.' }
     Assert-VentoyMedia $Media
     if ([IO.Path]::Exists("$target.part")) { throw "Inspect existing partial at $target.part" }
     $size = (Get-Item -LiteralPath $Stage).Length
@@ -361,8 +388,9 @@ function Publish-VentoyImage($Media, $Plan, $Stage) {
         }
         Assert-VentoyMedia $Media
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-        Copy-VentoyFile $Stage $partial
-        if (!(Test-VentoyImage $partial $entry)) { throw 'USB verification failed.' }
+        try { Copy-VentoyFile $Stage $partial }
+        catch [IO.IOException] { Stop-VentoyTransfer 'USB copy failed.' }
+        if (!(Test-VentoyImage $partial $entry)) { Stop-VentoyTransfer 'USB verification failed.' }
         if ($existing -and !$reclaim -and !(Test-VentoyPrevious $target $old)) { throw 'Destination changed.' }
         Assert-VentoyMedia $Media
         [IO.File]::Move($partial,$target,($existing -and !$reclaim))
@@ -374,16 +402,38 @@ function Publish-VentoyImage($Media, $Plan, $Stage) {
 # Return usable filesystem bytes for the data partition.
 function Get-VentoySpace($Root) { [IO.DriveInfo]::new($Root).AvailableFreeSpace }
 
-# Keep failed recovery evidence outside USB storage. Clean ordinary failures immediately.
-function Update-VentoyImage($Media, $Plan, $Directory, $ReferenceRoot) {
-    $scratch = [IO.Directory]::CreateTempSubdirectory("ventoy-$($Media.Id)-").FullName
-    $stage = Join-Path $scratch 'image'
+# Record a summary on the verified volume without exposing paths or signed URLs.
+function Write-VentoyFailure($Media, $Plan, $Attempt, $Reason) {
     try {
-        Save-VentoyImage $Plan $Directory $ReferenceRoot $stage
-        Publish-VentoyImage $Media $Plan $stage
-    } finally {
-        [IO.File]::Delete($stage)
-        [IO.Directory]::Delete($scratch)
+        Assert-VentoyMedia $Media
+        $path = Join-Path $Media.Root 'ventoy-updater.log'
+        $name = [IO.Path]::GetFileName($Plan.Target)
+        $stamp = [datetime]::UtcNow.ToString('u')
+        [IO.File]::AppendAllText($path, "$stamp image=`"$name`" attempts=$Attempt reason=`"$Reason`"`n")
+    } catch { Write-Warning 'Could not record the failure on the expected USB.' }
+}
+
+# Publish-VentoyImage repairs its journal before returning. Retry only after
+# successful recovery, with a fresh scratch directory and the same approved SHA.
+function Update-VentoyImage($Media, $Plan, $Directory, $ReferenceRoot) {
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        Assert-VentoyMedia $Media
+        $scratch = [IO.Directory]::CreateTempSubdirectory("ventoy-$($Media.Id)-").FullName
+        $stage = Join-Path $scratch 'image'
+        try {
+            Save-VentoyImage $Plan $Directory $ReferenceRoot $stage
+            Publish-VentoyImage $Media $Plan $stage
+            return
+        } catch {
+            $retry = $_.Exception.Data['VentoyRetry']
+            if ($retry -and $attempt -eq 1) { continue }
+            $reason = if ($retry) { $_.Exception.Message } else { 'Image transaction failed. See host diagnostics.' }
+            Write-VentoyFailure $Media $Plan $attempt $reason
+            throw
+        } finally {
+            [IO.File]::Delete($stage)
+            [IO.Directory]::Delete($scratch)
+        }
     }
 }
 

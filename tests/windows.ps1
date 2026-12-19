@@ -48,6 +48,30 @@ sources:
     $target = Join-Path $media.Root 'Sample.iso'
     Invoke-VentoyPlan $config $media Check $lab $null ''
     if (Test-Path $target) { throw 'Check wrote to media.' }
+    # Range retries must make progress and must stop after three resumes.
+    & {
+        $stage = Join-Path $lab 'download'
+        $transfer = @{count=0; stall=$false}
+        function Invoke-VentoyFetch {
+            $transfer.count++
+            if ($args -notcontains '--continue-at') { throw 'Missing range flag' }
+            if (!$transfer.stall) { [IO.File]::AppendAllText($stage,'x') }
+            throw 'Disconnected'
+        }
+        $entry = @{url='https://example.org/test'; bytes=4}
+        Receive-VentoyImage $entry $stage 4
+        if ($transfer.count -ne 4 -or [IO.File]::ReadAllText($stage) -ne 'xxxx') { throw 'Resume failed.' }
+        [IO.File]::Delete($stage)
+        $transfer.count = 0
+        $entry.bytes = 8
+        Assert-Rejected { Receive-VentoyImage $entry $stage 8 } 'Disconnected'
+        if ($transfer.count -ne 4) { throw 'Resume count exceeded.' }
+        [IO.File]::Delete($stage)
+        $transfer.count = 0
+        $transfer.stall = $true
+        Assert-Rejected { Receive-VentoyImage $entry $stage 8 } 'Disconnected'
+        if ($transfer.count -ne 1) { throw 'Retried without progress.' }
+    }
     # Reproduce a previous locked run leaving a stale reference in the environment.
     $referenceDir = Join-Path $lab 'reference'
     [void][IO.Directory]::CreateDirectory($referenceDir)
@@ -68,6 +92,11 @@ sources:
     [IO.File]::WriteAllText($target,'previous')
     # Locked replay must still use the reference and reject its incorrect bytes.
     Assert-Rejected { Invoke-VentoyPlan $config $media Apply $lab $lock $referenceDir } 'Source verification'
+    $log = Join-Path $media.Root 'ventoy-updater.log'
+    $lines = [IO.File]::ReadAllLines($log)
+    if ($lines.Count -ne 1 -or $lines[0] -notmatch 'image="Sample.iso" attempts=2 reason="Source verification failed."$') {
+        throw 'Missing or duplicated failure log.'
+    }
     if ([IO.File]::ReadAllText($target) -ne 'previous') { throw 'Stale reference was published.' }
     [IO.File]::WriteAllText($image,'bad')
     Assert-Rejected { Invoke-VentoyPlan $config $media Apply $lab $lock '' } 'Source verification'
@@ -88,6 +117,9 @@ sources:
             & $original $Path $Entry
         }
         Assert-Rejected { Invoke-VentoyPlan $config $media Apply $lab $lock '' } 'USB verification'
+    }
+    if ([IO.File]::ReadAllLines($log)[-1] -notmatch 'attempts=2 reason="USB verification failed."') {
+        throw 'Expected two attempts after USB verification failed.'
     }
     if ([IO.File]::ReadAllText($target) -ne 'previous') { throw 'Rollback failed.' }
     Invoke-VentoyPlan $config $media Apply $lab $lock ''
