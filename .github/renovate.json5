@@ -19,6 +19,18 @@
       "platformAutomerge": false
     },
     {
+      "description": "Let Renovate squash compatible action updates after required checks on the read-only Contractor job",
+      "matchManagers": ["github-actions"],
+      "matchFileNames": [".github/workflows/contractor-check.yml"],
+      "matchDepTypes": ["action"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "additionalBranchPrefix": "ci-",
+      "platformAutomerge": false,
+      "automergeType": "pr",
+      "automergeStrategy": "squash",
+      "automerge": true
+    },
+    {
       "matchManagers": [
         "github-actions"
       ],

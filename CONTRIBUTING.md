@@ -70,5 +70,6 @@ sh tests/run.sh
 
 - **sh-helpers**. Renovate tracks upstream GitHub releases. Compare the asset hash with the release digest and review the upstream licence. Include the asset, manifest and any required licence update together. Contribute library fixes upstream.
 - **Shell CI**. This is an exact copy of `workflows/shell.yml` from the pinned `forbish/repo-template` library revision. Use `--id shell-ci` for authorized refreshes. Keep project checks in `tests/run.sh` and propose shared workflow edits upstream. Renovate excludes the vendored workflow from direct edits. Keep its automatic tracking disabled and never pass private source credentials to pull request jobs.
+- **Contractor drift check**. Renovate can squash minor and patch action updates in `contractor-check.yml` after all required checks pass. The `ci-` branch prefix separates them from updates to the same action elsewhere. Remove this exception before granting the job secrets or write permissions. Major updates, other workflow changes and Contractor manifest changes require manual review.
 
 Contributions are accepted under the [MIT licence](LICENSE).
