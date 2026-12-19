@@ -20,7 +20,11 @@ function Assert-Rejected([scriptblock]$Operation, $Pattern) {
 function Get-Partition { @{Guid=$id; DiskNumber=$diskNumber; PartitionNumber=1} }
 function Get-Disk { @{Number=$diskNumber; UniqueId=$serial; BusType='USB'; PartitionStyle='GPT'; IsBoot=$false; IsSystem=$false} }
 function Get-Volume { @{UniqueId='fixture'; FileSystem='exFAT'} }
-function Get-VentoySpace { $space }
+function Get-VentoySpace($Root) {
+    if ($Root -eq $media.Root) { return $space }
+    return $hostSpace
+}
+$hostSpace = 1GB
 
 $lab = [IO.Directory]::CreateTempSubdirectory('ventoy-test-').FullName
 try {
@@ -167,6 +171,13 @@ sources:
     $lock = Read-VentoyLock $config (Join-Path $lab 'ventoy-manifest.lock.json')
     $space = 512MB
     [IO.File]::WriteAllText($target,'previous')
+    $hostSpace = 512MB
+    Assert-Rejected { Invoke-VentoyPlan $config $media Apply $lab $lock '' } 'Insufficient host space'
+    $hostSpace = 512MB + 4
+    Assert-Rejected { Invoke-VentoyPlan $config $media Apply $lab $lock '' } 'Insufficient host rollback space'
+    if ([IO.File]::ReadAllText($target) -ne 'previous') { throw 'Low host space lost original.' }
+    [IO.File]::Delete((Join-Path $media.Root 'ventoy-updater.log'))
+    $hostSpace = 1GB
     # Locked replay must still use the reference and reject its incorrect bytes.
     Assert-Rejected { Invoke-VentoyPlan $config $media Apply $lab $lock $referenceDir } 'Source verification'
     $log = Join-Path $media.Root 'ventoy-updater.log'
@@ -266,7 +277,14 @@ sources:
     Assert-Rejected { Invoke-VentoyPlan $config $media Apply $lab $lock '' } 'original disk identity'
     [IO.File]::WriteAllText($pending,$saved)
     if (![IO.File]::Exists($backup)) { throw 'Lost recovery evidence.' }
-    Invoke-VentoyPlan $config $media Apply $lab $lock ''
+    # Restore the old USB file before reporting that a local source is offline.
+    & {
+        function curl.exe { throw 'Unexpected download' }
+        [IO.File]::Move($image,"$image.offline")
+        try {
+            Assert-Rejected { Invoke-VentoyPlan $config $media Apply $lab $null '' $true } 'Bad local image'
+        } finally { [IO.File]::Move("$image.offline",$image) }
+    }
     if ([IO.File]::ReadAllText($target) -ne 'good' -or [IO.File]::Exists($partial) -or
         [IO.File]::ReadAllText("$target.part") -ne 'unrelated' -or (Get-ChildItem -Force $media.State)) {
         throw 'Restart recovery lost data or left state behind.'

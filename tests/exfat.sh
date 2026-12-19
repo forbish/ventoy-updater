@@ -7,7 +7,8 @@ if [ "${1:-}" != --isolated ] || [ "$(readlink /proc/self/ns/mnt)" = "$(readlink
     exec unshare --mount --propagation private -- sh tests/exfat.sh --isolated
 fi
 mount -t tmpfs -o mode=0755 tmpfs /etc/cron.d
-lab=$(mktemp -d /run/ventoy-loop.XXXXXXXX)
+# /run may be noexec and too small for the 640 MiB loopback disk.
+lab=$(mktemp -d /root/ventoy-loop.XXXXXXXX)
 loop='' id=''
 cleanup() {
     if mountpoint -q "$lab/media"; then umount "$lab/media" || exit 1; fi

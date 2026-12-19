@@ -236,6 +236,13 @@ function Test-VentoyPrevious($Path, $Snapshot) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -eq $Snapshot.checksum
 }
 
+# Leave the same free-space reserve for host copies as for downloads.
+function Copy-VentoyHostImage($Source, $Stage) {
+    $bytes = (Get-Item -LiteralPath $Source).Length
+    if ((Get-VentoySpace $Stage) -lt ($bytes + 512MB)) { throw 'Insufficient host space.' }
+    [IO.File]::Copy($Source,$Stage)
+}
+
 # Locate a local reference or stage a bounded HTTPS download on the host.
 function Save-VentoyImage($Plan, $Directory, $ReferenceRoot, $Stage) {
     $row = $Plan.Row
@@ -243,14 +250,14 @@ function Save-VentoyImage($Plan, $Directory, $ReferenceRoot, $Stage) {
     if ($ReferenceRoot) {
         foreach ($folder in '', 'iso-files', 'qcow2-files', 'ISO/Managed', 'Cluster/Managed') {
             $candidate = Join-Path $ReferenceRoot $folder $row.file
-            if ([IO.File]::Exists($candidate)) { return [IO.File]::Copy($candidate,$Stage) }
+            if ([IO.File]::Exists($candidate)) { return Copy-VentoyHostImage $candidate $Stage }
         }
     }
     if ($row.provider -eq 'local') {
-        return [IO.File]::Copy([IO.Path]::GetFullPath($row.selector,$Directory),$Stage)
+        return Copy-VentoyHostImage ([IO.Path]::GetFullPath($row.selector,$Directory)) $Stage
     }
     if ($row.provider -eq 'windows11' -and !$entry.converted -and $env:VENTOY_WINDOWS11_ISO) {
-        return [IO.File]::Copy($env:VENTOY_WINDOWS11_ISO,$Stage)
+        return Copy-VentoyHostImage $env:VENTOY_WINDOWS11_ISO $Stage
     }
     if ($entry.url -eq '-') { throw "Missing exact reference for $($row.file)" }
     $limit = [IO.DriveInfo]::new($Stage).AvailableFreeSpace - 512MB
@@ -332,7 +339,7 @@ function Get-VentoyPartialPath($Target, $Token) {
 function Repair-VentoyTransaction($Media, $Mode) {
     $path = Join-Path $Media.State 'pending.json'
     if (!(Test-Path -LiteralPath $path)) { return }
-    if ($Mode -ne 'Apply') { throw "Pending recovery at $path. Run Apply first." }
+    if ($Mode -ne 'Apply') { throw "Pending recovery at $path. Run -Update first." }
     $record = [IO.File]::ReadAllText($path) | ConvertFrom-Json -AsHashtable
     # A cloned GPT can present the same partition GUID on different hardware.
     if ($record['diskId'] -isnot [string] -or $record.diskId -cne $Media.Identity.DiskId) {
@@ -392,6 +399,7 @@ function Publish-VentoyImage($Media, $Plan, $Stage) {
     $backup = Join-Path $Media.State "$($record.token).rollback"
     try {
         if ($reclaim) {
+            if ((Get-VentoySpace $Media.State) -lt ($old.bytes + 512MB)) { throw 'Insufficient host rollback space.' }
             Copy-VentoyFile $target $backup
             if (!(Test-VentoyPrevious $backup $old)) { throw 'Rollback verification failed.' }
             Assert-VentoyMedia $Media
@@ -448,11 +456,23 @@ function Update-VentoyImage($Media, $Plan, $Directory, $ReferenceRoot) {
     }
 }
 
+# Check live inputs only after any pending USB transaction has been repaired.
+function Assert-VentoyInputs($Config, $Directory) {
+    $null = Get-Command curl.exe
+    foreach ($row in $config.images) {
+        if ($row.transform -ne 'none' -or $row['download'] -eq 'esd') { throw "Use Linux to convert $($row.file), or run -Update -Locked with a prepared reference." }
+        if ($row.provider -eq 'local' -and !(Test-VentoyImage ([IO.Path]::GetFullPath($row.selector,$Directory)) @{
+            sha=256; bytes=0; checksum=$row.approved_sha256
+        })) { throw "Bad local image for $($row.file)" }
+    }
+}
+
 # Resolve the entire set before starting writes. Never prune unrelated or legacy media.
-function Invoke-VentoyPlan($Config, $Media, $Mode, $Directory, $Lock, $ReferenceRoot) {
+function Invoke-VentoyPlan($Config, $Media, $Mode, $Directory, $Lock, $ReferenceRoot, $Preflight = $false) {
     # Only a validated lock authorizes reference lookup, even when inherited from the environment.
     if (!$Lock) { $ReferenceRoot = $null }
     Repair-VentoyTransaction $Media $Mode
+    if ($Preflight -and !$Lock) { Assert-VentoyInputs $Config $Directory }
     $layout = Get-VentoyLayout $Media.Root $Config.images
     $plans = for ($i = 0; $i -lt $Config.images.Count; $i++) {
         $row = $Config.images[$i]
@@ -558,15 +578,8 @@ ventoy-updater.ps1 -Deploy [-DriveLetter X]
     if ($Action -eq 'Validate') { return "Valid manifest ($($config.images.Count) images)." }
     if (!$IsWindows) { throw 'Use the POSIX command on Linux.' }
     if ($routine -or $Action -eq 'Doctor') {
-        foreach ($tool in 'Get-Partition','Get-Volume','Get-Disk','curl.exe') { $null = Get-Command $tool }
-        if (!$Locked) {
-            foreach ($row in $config.images) {
-                if ($row.transform -ne 'none' -or $row['download'] -eq 'esd') { throw "Use Linux to convert $($row.file), or run -Update -Locked with a prepared reference." }
-                if ($row.provider -eq 'local' -and !(Test-VentoyImage ([IO.Path]::GetFullPath($row.selector,$PSScriptRoot)) @{
-                    sha=256; bytes=0; checksum=$row.approved_sha256
-                })) { throw "Bad local image for $($row.file)" }
-            }
-        }
+        foreach ($tool in 'Get-Partition','Get-Volume','Get-Disk') { $null = Get-Command $tool }
+        if (!$Locked -and ($Deploy -or $Action -eq 'Doctor')) { Assert-VentoyInputs $config $PSScriptRoot }
         if (!$routine -and !$DriveLetter -and !$PartitionId) { return 'Host checks passed.' }
         if ($routine) {
             $expected = if ($PartitionId) { $PartitionId } else { [guid]::Empty }
@@ -594,7 +607,7 @@ ventoy-updater.ps1 -Deploy [-DriveLetter X]
                 Repair-VentoyTransaction $media Check
                 return Install-VentoySchedule $media $Python
             }
-            Invoke-VentoyPlan $config $media $Action $PSScriptRoot $lock $Reference
+            Invoke-VentoyPlan $config $media $Action $PSScriptRoot $lock $Reference $routine
         } finally { $mutex.ReleaseMutex() }
     } finally { $mutex.Dispose() }
 }
