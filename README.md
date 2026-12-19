@@ -1,6 +1,4 @@
-<p align="center">
-  <img src=".github/ventoy-updater.svg" width="128" height="128" alt="A light blue USB drive riding a swirl of wind shaped like a refresh arrow">
-</p>
+![A light blue USB drive riding a swirl of wind shaped like a refresh arrow](assets/ventoy-updater.svg)
 
 # Ventoy Updater
 

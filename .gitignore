@@ -1,8 +1,12 @@
 /ventoy-manifest.yaml
 /ventoy-manifest.lock.json
 
-# Local media, scratch data and interrupted lock writes
-/assets/
+# Keep local media private and track only the README logo.
+!/assets/
+/assets/*
+!/assets/ventoy-updater.svg
+
+# Scratch data and interrupted lock writes
 /work/
 /.ventoy-lock.*
 /.ventoy-lock-rows.*
