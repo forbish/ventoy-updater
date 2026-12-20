@@ -161,10 +161,13 @@ sources:
     $savedReference = $env:VENTOY_LOCK_SOURCE
     try {
         $env:VENTOY_LOCK_SOURCE = $referenceDir
-        & {
+        # Reload only the environment default. Keep storage and space mocks in scope.
+        $inherited = & {
             . (Join-Path $project 'ventoy-updater.ps1')
-            Invoke-VentoyPlan $config $media Apply $lab $null $Reference
+            $Reference
         }
+        if ($inherited -ne $referenceDir) { throw 'Reference default was not inherited.' }
+        Invoke-VentoyPlan $config $media Apply $lab $null $inherited
     } finally { $env:VENTOY_LOCK_SOURCE = $savedReference }
     if ([IO.File]::ReadAllText($target) -ne 'good') { throw 'Live apply used the reference.' }
     Invoke-VentoyPlan $config $media WriteLock $lab $null ''

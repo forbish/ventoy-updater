@@ -239,7 +239,7 @@ function Test-VentoyPrevious($Path, $Snapshot) {
 # Leave the same free-space reserve for host copies as for downloads.
 function Copy-VentoyHostImage($Source, $Stage) {
     $bytes = (Get-Item -LiteralPath $Source).Length
-    if ((Get-VentoySpace $Stage) -lt ($bytes + 512MB)) { throw 'Insufficient host space.' }
+    if ((Get-VentoySpace ([IO.Path]::GetDirectoryName($Stage))) -lt ($bytes + 512MB)) { throw 'Insufficient host space.' }
     [IO.File]::Copy($Source,$Stage)
 }
 
@@ -260,7 +260,7 @@ function Save-VentoyImage($Plan, $Directory, $ReferenceRoot, $Stage) {
         return Copy-VentoyHostImage $env:VENTOY_WINDOWS11_ISO $Stage
     }
     if ($entry.url -eq '-') { throw "Missing exact reference for $($row.file)" }
-    $limit = [IO.DriveInfo]::new($Stage).AvailableFreeSpace - 512MB
+    $limit = (Get-VentoySpace ([IO.Path]::GetDirectoryName($Stage))) - 512MB
     if ($limit -le 0 -or $entry.bytes -gt $limit) { throw 'Insufficient host space.' }
     if ($entry.bytes) { $limit = $entry.bytes }
     Receive-VentoyImage $entry $Stage $limit
