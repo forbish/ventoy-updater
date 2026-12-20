@@ -1815,7 +1815,11 @@ doctor() (
     if is_non_empty "$partition"; then
         assert_media || return 1
         state_dir=$state_parent/$partition
-        doctor_space "$root" 536870912 || failed=1
+        # A smaller replacement can restore the reserve on a nearly full USB.
+        # Check access here and let reserve_usb_space account for the old file.
+        usb_minimum=536870912
+        if is_true "$routine"; then usb_minimum=0; fi
+        doctor_space "$root" "$usb_minimum" || failed=1
         if { [ -e "$state_dir" ] || [ -L "$state_dir" ]; }; then
             private_state || { error "Insecure state directory: $state_dir"; failed=1; }
             state_parent=$state_dir

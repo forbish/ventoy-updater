@@ -245,13 +245,35 @@ install_cron() {
 main "$@"
 EOF
 chmod +x route
+mock_usb_space() {
+    export usb_free="$1"
+cat >bin/df <<'EOF'
+#!/bin/sh
+for last do :; done
+if [ "$last" = "$media" ]; then
+    printf 'Filesystem blocks used available\nusb 1 0 %s\n' "$usb_free"
+else
+    exec "$real_df" "$@"
+fi
+EOF
+    chmod +x bin/df
+}
+# Start one byte below the USB reserve. A four-byte replacement needs
+# at least five reclaimable bytes. Never discard an undersized original.
+mock_usb_space 536870911
+printf old! >"$media/test.iso"
 run_script "$lab/route" -u -n
-test ! -e "$media/test.iso"
 run_script "$lab/route" -d
+test "$(cat "$media/test.iso")" = old!
+reject run_script "$lab/route" -u
+grep -q 'Insufficient USB space' failure.log
+test "$(cat "$media/test.iso")" = old!
+rm "$media/ventoy-updater.log"
+printf older >"$media/test.iso"
 run_script "$lab/route" --update
 cmp image "$media/test.iso"
 printf '%s\n' --check-ventoy install --update-ventoy | cmp - routes
-rm "$media/test.iso" route routes
+rm "$media/test.iso" route routes bin/df
 if [ "$(id -u)" != 0 ]; then
     cli --update --dry-run
     cli -n
@@ -321,15 +343,7 @@ test -z "$(ls -A scratch)"
 local_manifest
 reject run --check --locked
 # Force the backup path and interrupt publication after reclaiming USB space.
-cat >bin/df <<'EOF'
-#!/bin/sh
-for last do :; done
-if [ "$last" = "$media" ]; then
-    printf 'Filesystem blocks used available\nusb 1 0 536870912\n'
-else
-    exec "$real_df" "$@"
-fi
-EOF
+mock_usb_space 536870912
 cat >bin/cat <<'EOF'
 #!/bin/sh
 case ${2:-} in
