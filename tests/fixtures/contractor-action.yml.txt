@@ -1,0 +1,20 @@
+name: Contractor drift check
+description: Check that the files in a Contractor manifest match their pinned upstream content.
+inputs:
+  root:
+    description: Consumer repository directory containing the Contractor manifest
+    default: .
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      with:
+        python-version: "3.12"
+    - name: Check vendored files
+      shell: bash
+      env:
+        VENDORED_ACTION_PATH: ${{ github.action_path }}
+        VENDORED_CONSUMER_ROOT: ${{ inputs.root }}
+      run: |
+        python3 -m pip install -r "$VENDORED_ACTION_PATH/requirements.txt"
+        python3 "$VENDORED_ACTION_PATH/tools/sync-vendored.py" --root "$VENDORED_CONSUMER_ROOT" --check
