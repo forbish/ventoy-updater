@@ -42,6 +42,27 @@
           "digestSource": "https://github.com/forbish/sh-helpers/releases/download/v1.0.1/sh-helpers"
         }
       ]
+    },
+    {
+      "id": "contractor-pilot",
+      "depName": "forbish/contractor",
+      "datasource": "github-releases",
+      "versioning": "semver",
+      "currentValue": "v1.0.15",
+      "trackUpdates": true,
+      "fetch": {
+        "type": "github-tagged-files",
+        "repo": "forbish/contractor",
+        "refTemplate": "{{version}}"
+      },
+      "files": [
+        {
+          "source": "action.yml",
+          "target": "tests/fixtures/contractor-action.yml.txt",
+          "digest": "sha256:499e12b757877e8afce32005aaa20f062fd7c85ff2e02086b927d95aa6407a16",
+          "digestSource": "https://raw.githubusercontent.com/forbish/contractor/v1.0.15/action.yml"
+        }
+      ]
     }
   ]
 }
