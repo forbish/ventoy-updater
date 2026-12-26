@@ -109,8 +109,14 @@ def validate_row(name, row, preset):
         return isinstance(value, str) and re.fullmatch(pattern, value, re.ASCII)
 
     leaf = r"(?i)(?=.{1,255}\Z)[a-z0-9][a-z0-9 ._()+&\x27-]*\.(iso|img|qcow2)"
+    def valid_filename(value):
+        # Windows reserves device names even before additional suffixes.
+        return matches(value, leaf) and not re.fullmatch(
+            r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]",
+            value.partition(".")[0].rstrip(), re.IGNORECASE | re.ASCII)
+
     file = row["file"]
-    require(matches(file, leaf), "invalid file")
+    require(valid_filename(file), "invalid file")
     if preset:
         require(Path(file).suffix.lower() == Path(preset["file"]).suffix.lower(),
                 "file extension must match the preset")
@@ -141,14 +147,12 @@ def validate_row(name, row, preset):
             (row["transform"] == "qcow2" and row["folder"] == "disk"), "invalid transform")
     if "legacy" in row:
         legacy = mapping(row["legacy"], {"file", "sha"}, f"sources.{name}.legacy")
-        require(matches(legacy.get("file"), leaf), "invalid legacy file")
+        require(valid_filename(legacy.get("file")), "invalid legacy file")
         require(matches(legacy.get("sha"), rf"[0-9a-f]{{{sha // 4}}}"), "invalid legacy sha")
 
 
-try:
-    manifest = Path(sys.argv[1])
-    with manifest.open(encoding="utf-8") as stream:
-        data = stream.read(1_048_577)
+def normalize(data):
+    """Validate a file or a wizard preview through the same parser."""
     if len(data) > 1_048_576:
         raise ValueError("manifest exceeds 1 MiB")
     config = mapping(yaml.load(data, Loader=ManifestLoader), {"version", "sources"}, "manifest")
@@ -213,6 +217,68 @@ try:
         # Match the original jq -cS output byte for byte, including the final LF.
         canonical = json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         result["manifest-sha256"] = hashlib.sha256((canonical + "\n").encode()).hexdigest()
-    print(json.dumps(result))
+    return result
+
+
+def generate(manifest):
+    """Offer starter sources offline. Publish only a validated, accepted selection."""
+    if manifest.exists() or manifest.is_symlink():
+        raise ValueError("Already exists. Edit sources in your manifest or move it aside first.")
+    presets = yaml.load(PRESETS, Loader=ManifestLoader)
+    notes = {"talos-amd64": "Linux conversion", "windows-11-amd64": "Linux ESD conversion",
+             "windows-server-2025-eval": "requires publisher filename and SHA-256"}
+    choices = {}
+    print("Choose starter images. You can edit sources in YAML later.")
+    for number, (name, row) in enumerate(presets.items(), 1):
+        choices[str(number)] = name
+        note = f" ({notes[name]})" if name in notes else ""
+        print(f"  {number}. {row['file']}{note}")
+    print("  +  Add a local file or fixed HTTPS download with a known SHA-256")
+    tokens = input("Numbers separated by spaces, e.g. 1 2 + (Enter cancels): ").replace(",", " ").split()
+    if not tokens:
+        sys.exit("Cancelled.")
+    sources = {}
+    for token in tokens:
+        if token == "+":
+            name = input("Source name (e.g. rescue-iso): ").strip()
+            if name in presets:
+                raise ValueError("Choose a name distinct from the built-in presets.")
+            location = input("Local path or HTTPS URL: ").strip()
+            if "://" in location and not location.startswith("https://"):
+                raise ValueError("Use HTTPS for remote images.")
+            item = ({"provider": "pinned", "url": location} if location.startswith("https://")
+                    else {"provider": "local", "path": location})
+            item["file"] = input("Filename on USB: ").strip()
+            item["approved-sha256"] = input("Approved SHA-256: ").strip().lower()
+        elif token in choices:
+            name = choices[token]
+            item = {}
+            if name == "windows-server-2025-eval":
+                item["selector"] = input("Exact Microsoft ISO filename: ").strip()
+                item["approved-sha256"] = input("Approved SHA-256: ").strip().lower()
+        else:
+            raise ValueError(f"Unknown selection: {token!r}")
+        if name in sources:
+            raise ValueError(f"Duplicate selection: {name}")
+        sources[name] = item
+    data = yaml.safe_dump({"version": 2, "sources": sources}, sort_keys=False)
+    normalize(data)
+    print(f"\n{manifest}\n{data}")
+    if input("Save this manifest? [y/N] ").strip().lower() not in ("y", "yes"):
+        sys.exit("Cancelled.")
+    with open(manifest, "x", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+        stream.write(data)
+    print("Saved. Use update with dry-run to check your stick.")
+
+
+try:
+    manifest = Path(sys.argv[1])
+    if sys.argv[2:] == ["--generate"]:
+        generate(manifest)
+    else:
+        with manifest.open(encoding="utf-8") as stream:
+            print(json.dumps(normalize(stream.read(1_048_577))))
+except (EOFError, KeyboardInterrupt):
+    sys.exit("Cancelled.")
 except (OSError, ValueError, yaml.YAMLError) as err:
     sys.exit(f"{sys.argv[1]}: {err}")

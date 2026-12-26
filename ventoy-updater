@@ -1,5 +1,5 @@
 #!/bin/sh
-# Ventoy media maintenance for Linux. Run from a trusted host directory.
+# Ventoy media maintenance for Linux. Use a trusted host for privileged runs.
 # When launched explicitly under native zsh, use sh globbing and splitting.
 if [ -n "${ZSH_VERSION:-}" ] && command -v emulate >/dev/null 2>&1; then
     emulate sh
@@ -16,6 +16,22 @@ if [ "$((1024 * 1024 * 1024 * 24))" != 25769803776 ] ||
 fi
 unset probe
 uid=$(id -u)
+state_home=${VENTOY_REFRESH_STATE_DIR:-/var/lib/ventoy-refresh}
+lock_home=/run/lock
+platform=$(uname -s)
+if [ "$platform" = Darwin ]; then
+    lock_home=/private/tmp
+    # The common transaction code uses GNU file and digest utilities.
+    for prefix in /opt/homebrew /usr/local; do
+        if [ -x "$prefix/opt/coreutils/libexec/gnubin/stat" ]; then
+            PATH="$prefix/opt/coreutils/libexec/gnubin:$prefix/opt/findutils/libexec/gnubin:$prefix/opt/gnu-sed/libexec/gnubin:$PATH"
+            export PATH
+            break
+        fi
+    done
+    # macOS lacks syncfs(2). Flush all pending writes before readback.
+    sync() { command sync; }
+fi
 tab=$(printf '\t')
 newline='
 '
@@ -67,39 +83,31 @@ var_from_heredoc help_doc <<'HELP'
 █▌ ╚═════╝ ╚═╝     ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚═╝  ╚═╝ ▐█
 ███████████████████████████████████████████████████████████████
 
-Maintain a Ventoy USB from a host-owned YAML manifest.
-Keep sh-helpers, ventoy-manifest.py and ventoy-manifest.yaml beside this command.
-Use a Linux host with 64-bit shell arithmetic, GNU tools, util-linux and PyYAML.
+Maintain a Ventoy USB from ventoy-manifest.yaml beside this command.
 
-Usage:
-  ventoy-updater --validate
-  ventoy-updater --doctor [MOUNTPOINT PARTUUID]
-  ventoy-updater [ACTION] [OPTIONS] MOUNTPOINT PARTUUID
-  ventoy-updater --init [--locked] [--erase] MOUNTPOINT /dev/disk/by-id/usb-...
-
-Actions (choose one):
-  --validate          Validate ventoy-manifest.yaml without a USB.
-  --doctor            Check dependencies, space and optional mounted media.
-  --check, -c         Compare images without writing (default).
-  --apply, -a         Verify and refresh managed images.
-  --write-lock        Record the verified reference image set on the host.
-  --install-cron      Install the weekly refresh job on the host.
-  --check-ventoy      Check the installed bootloader against upstream.
-  --update-ventoy     Update the bootloader with recovery copies.
-  --init              Preview setup of a whole USB disk.
+Usage: ventoy-updater [options] [MOUNTPOINT PARTUUID]
 
 Options:
-  --locked, -l        Use the host lock with --check, --apply or --init.
-  --with-bootloader   Include bootloader updates with --apply or --install-cron.
-  --erase             ERASE the selected USB during --init. No short alias.
-  --verbose, -V       Show progress on stderr.
-  --debug, -D         Show parser diagnostics and verbose progress.
-  --version, -v       Print the updater version.
-  --help, -h          Show this help.
+  --generate / -g    Choose starter images and preview a new manifest
+  --install  / -i    Install Ventoy and images on a USB (Linux, erases disk)
+  --update   / -u    Refresh images and, as root on Linux, Ventoy itself
+  --deploy   / -d    Schedule weekly updates from a trusted Linux host
+  --dry-run  / -n    Preview an install or update without writing to the USB
+  --verbose  / -V    Show progress
+  --debug    / -D    Show diagnostics
+  --version  / -v    Print version
+  --help     / -h    Show this guide
 
-Existing commands with both operands before the flags are also supported.
-Use the data partition's GPT PARTUUID for writes. Only read-only --check
-accepts a short exFAT UUID. See the README for the strict Secure Boot policy.
+Examples:
+  ventoy-updater -g            Choose images without a USB
+  sudo ventoy-updater -i       Select an unmounted USB and confirm its ID
+  sudo ventoy-updater -u -n    Preview changes on one mounted Ventoy USB
+  sudo ventoy-updater -u       Apply updates
+  sudo ventoy-updater -d       Deploy the weekly cron job
+
+Install accepts MOUNTPOINT /dev/disk/by-id/usb-... instead of PARTUUID.
+Run privileged commands from a trusted host. A portable copy updates its
+own images as a regular user.
 HELP
 
 partition_pattern='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
@@ -117,9 +125,14 @@ arg_bool -v want_write_lock -f --write-lock
 arg_bool -v want_install_cron -f --install-cron
 arg_bool -v want_check_ventoy -f --check-ventoy
 arg_bool -v want_update_ventoy -f --update-ventoy
-arg_bool -v want_init -f --init
+want_update='' want_deploy='' dry_run='' routine=false
+arg_bool -v want_update -f --update -f -u
+want_generate=''
+arg_bool -v want_generate -f --generate -f -g
+arg_bool -v want_init -f --install -f -i
+arg_bool -v want_deploy -f --deploy -f -d
+arg_bool -v dry_run -f --dry-run -f -n
 arg_bool -v locked -f --locked -f -l
-arg_bool -v erase -f --erase
 arg_bool -v with_bootloader -f --with-bootloader
 
 # Count each enabled action once, including aliases. Reject competing modes.
@@ -141,14 +154,30 @@ validate_options() {
     select_action "$want_install_cron" --install-cron
     select_action "$want_check_ventoy" --check-ventoy
     select_action "$want_update_ventoy" --update-ventoy
+    select_action "$want_generate" --generate
     select_action "$want_init" --init
+    if is_true "$want_init"; then
+        if is_true "$want_update" || is_true "$want_deploy"; then fatal_arg 'Choose one action.'; fi
+        if is_true "$dry_run"; then switches=$((switches + 1)); else erase=true; fi
+    elif is_true "$want_update" || is_true "$want_deploy" || is_true "$dry_run"; then
+        if is_non_empty "$mode" || is_true "$locked" || is_true "$with_bootloader" || is_true "$erase"; then
+            fatal_arg 'Do not mix update or deploy with other actions.'
+        fi
+        routine=true
+        if is_true "$want_deploy"; then
+            if is_true "$want_update" || is_true "$dry_run"; then fatal_arg 'Choose update or deploy.'; fi
+            mode=--install-cron
+            switches=1
+        else
+            mode=--apply
+            if is_true "$want_update"; then switches=1; fi
+            if is_true "$dry_run"; then mode=--check; switches=$((switches + 1)); fi
+        fi
+        if eq "$uid" 0 && str_eq "$platform" Linux; then bootloader=--with-bootloader; fi
+    fi
     if is_empty "$mode"; then mode=--check; fi
     if is_true "$locked"; then
         is_in "$mode" '--check --apply --init' || fatal_arg "--locked is incompatible with $mode."
-        switches=$((switches + 1))
-    fi
-    if is_true "$erase"; then
-        str_eq "$mode" --init || fatal_arg '--erase requires --init.'
         switches=$((switches + 1))
     fi
     if is_true "$with_bootloader"; then
@@ -161,6 +190,7 @@ validate_options() {
 
 # Accept options first or after the two operands used by earlier cron entries.
 parse_cli() {
+    if eq "$#" 0; then set -- --help; fi
     legacy_order=false
     if ge "$#" 2 && ! startswith - "$1" && ! startswith - "$2"; then
         legacy_order=true
@@ -182,8 +212,34 @@ parse_cli() {
     done
     debug "Parsed $PARSE_ARGS_CONSUMED option arguments (operands first: $legacy_order)"
     validate_options "$explicit"
+    if is_true "$routine" && ! eq "$uid" 0 && [ -z "${VENTOY_REFRESH_STATE_DIR:-}" ]; then
+        state_home=${XDG_STATE_HOME:-$HOME/.local/state}/ventoy-refresh
+    fi
+    if str_eq "$platform" Darwin; then
+        case $mode in
+            --install-cron|--init|--update-ventoy|--check-ventoy)
+                fatal_error 'Cron installation and Ventoy disk operations require Linux.' ;;
+        esac
+        is_empty "$bootloader" || fatal_error 'Ventoy bootloader updates require Linux.'
+    fi
     if is_true "$legacy_order"; then
         set -- "$mount_arg" "$device_arg" ${1+"$@"}
+    fi
+    if str_eq "$mode" --init && eq "$#" 0; then
+        choose_install_target
+        set -- "$install_root" "$install_disk"
+    fi
+    if is_true "$routine" && eq "$#" 0; then
+        if str_eq "$platform" Darwin; then
+            check_tools python3 diskutil || exit 1
+        else
+            check_tools lsblk jq || exit 1
+        fi
+        selection=$(discover_target) || exit 1
+        IFS="$tab" read -r selected_id selected_mount <<EOF
+$selection
+EOF
+        set -- "$selected_mount" "$selected_id"
     fi
     validate_target ${1+"$@"}
 }
@@ -194,8 +250,59 @@ matches_pattern() {
     is_pattern "$1" "$2"
 }
 
+# List mounted USB data partitions paired with a Ventoy EFI partition.
+# Use tab-separated records only for paths without control characters.
+media_candidates() (
+    if str_eq "$platform" Darwin; then
+        python3 -I "$script_dir/ventoy-macos.py" list
+        return
+    fi
+    disks=$(lsblk -J -o NAME,TYPE,TRAN,PTTYPE,PARTUUID,FSTYPE,MOUNTPOINT,LABEL) || return 1
+    printf '%s\n' "$disks" | jq -r '
+        .blockdevices[] | select(.type=="disk" and .tran=="usb" and .pttype=="gpt")
+        | select(any(.children[]?; .label=="VTOYEFI" and .fstype=="vfat"))
+        | .children[] | select(.type=="part" and .fstype=="exfat" and .partuuid and .mountpoint)
+        | select(.mountpoint | startswith("/") and (test("[[:cntrl:]]") | not))
+        | .partuuid + "\t" + .mountpoint'
+)
+
+# Prefer the executing stick. Never guess between several attached drives or
+# silently target another stick when our own configuration is invalid.
+discover_target() (
+    candidates=$(media_candidates) || { error 'Could not list mounted Ventoy drives.'; return 1; }
+    count=0
+    selected=''
+    while IFS="$tab" read -r candidate mount; do
+        matches_pattern "$candidate" "$partition_pattern" || continue
+        [ -d "$mount" ] || continue
+        if { str_eq "$script_dir" "$mount" || startswith "$mount/" "$script_dir"; } &&
+           str_eq "$(stat -Lc %d -- "$mount")" "$(stat -Lc %d -- "$script_dir")"; then
+            printf '%s\t%s\n' "$candidate" "$mount"
+            return
+        fi
+        count=$((count + 1))
+        selected=$candidate$tab$mount
+    done <<EOF
+$candidates
+EOF
+    if [ -f "$script_dir/ventoy/ventoy.json" ]; then
+        error 'Cannot identify the stick containing this command. Specify MOUNTPOINT PARTUUID.'
+        return 1
+    fi
+    case $count in
+        0) error 'No mounted GPT Ventoy USB found. Mount the exFAT partition first.'; return 1 ;;
+        1) printf '%s\n' "$selected" ;;
+        *) error 'Several Ventoy sticks found. Specify MOUNTPOINT PARTUUID.'
+           printf '%s\n' "$candidates" >&2; return 1 ;;
+    esac
+)
+
 # Normalize mountpoint and disk or partition arguments before any privileged action.
 validate_target() {
+    if str_eq "$mode" --generate; then
+        eq "$#" 0 || fatal_arg '--generate takes no operands.'
+        return
+    fi
     if str_eq "$mode" --validate; then
         eq "$#" 0 || fatal_arg '--validate takes no operands.'
         return
@@ -206,6 +313,21 @@ validate_target() {
     is_dir "$1" || fatal_arg "Mountpoint directory does not exist: $1"
     root=$(realpath -e -- "$1")
     str_ne "$root" / || fatal_arg 'The mountpoint cannot be /.'
+    # Manual, unprivileged refreshes may use a verified portable copy.
+    # Cron and boot maintenance must remain usable while the USB is unmounted.
+    if str_ne "$mode" --init; then
+        script_device=$(stat -Lc %d -- "$script_dir")
+        target_device=$(stat -Lc %d -- "$root")
+        if str_eq "$script_device" "$target_device"; then
+            case $mode in
+                --doctor|--check|--apply)
+                    if eq "$uid" 0 || is_non_empty "$bootloader" || is_true "$locked"; then
+                        fatal_error 'Use a trusted host directory for privileged or locked runs.'
+                    fi ;;
+                *) fatal_error 'Use a trusted host directory for this action.' ;;
+            esac
+        fi
+    fi
     if str_eq "$mode" --init; then
         device=$2
     elif matches_pattern "$2" "$partition_pattern"; then
@@ -237,8 +359,13 @@ strict_policy() (
 
 # Check the live exFAT mount, identity and strict policy. Pin its PARTUUID on first use.
 assert_media() {
-    expected_partition=${1:-$partition}
-    mounted=$(findmnt -n -M "$root" -o FSTYPE,UUID,PARTUUID) || {
+    expected_partition=$partition
+    if str_eq "$platform" Darwin; then
+        mounted=$(python3 -I "$script_dir/ventoy-macos.py" info "$root") || return 1
+    else
+        mounted=$(findmnt -n -M "$root" -o FSTYPE,UUID,PARTUUID) || mounted=''
+    fi
+    is_non_empty "$mounted" || {
         error "No mounted volume at $root."
         return 1
     }
@@ -252,7 +379,7 @@ EOF
         error "Expected the strict Ventoy volume ${expected_partition:-$uuid} at $root."
         return 1
     fi
-    if eq "$#" 0; then partition=$(tolower "$mounted_partition"); fi
+    partition=$(tolower "$mounted_partition")
 }
 
 # Pass curl arguments through the HTTPS-only transport, including on redirects.
@@ -285,8 +412,13 @@ install_cron() (
     trap 'rm -f -- "$staging"' EXIT
     {
         printf '%s\n' "$marker" 'PATH=/usr/sbin:/usr/bin:/sbin:/bin'
-        printf '25 3 * * 0 root /usr/bin/mountpoint -q -- %s && /usr/bin/systemd-cat -t ventoy-updater /bin/sh %s %s %s --apply%s\n' \
-            "$root" "$script_path" "$root" "$partition" "${bootloader:+ $bootloader}"
+        if is_true "$routine"; then
+            printf '25 3 * * 0 root /usr/bin/mountpoint -q -- %s && /usr/bin/systemd-cat -t ventoy-updater /bin/sh %s --update %s %s\n' \
+                "$root" "$script_path" "$root" "$partition"
+        else
+            printf '25 3 * * 0 root /usr/bin/mountpoint -q -- %s && /usr/bin/systemd-cat -t ventoy-updater /bin/sh %s %s %s --apply%s\n' \
+                "$root" "$script_path" "$root" "$partition" "${bootloader:+ $bootloader}"
+        fi
     } > "$staging"
     chmod 0644 -- "$staging"
     if is_file "$job" && str_eq "$(stat -c '%u:%g:%a' -- "$job")" '0:0:644' && cmp -s -- "$staging" "$job"; then
@@ -358,152 +490,12 @@ fetch_ventoy_package() (
        str_eq "$(cat -- "$workspace/ventoy-$version/ventoy/version")" "$version"
 )
 
-# Distinguish an empty directory from a failed inspection before an erase.
-empty_directory() (
-    is_dir "$1" || return 1
-    child=$(find "$1" -mindepth 1 -maxdepth 1 -print -quit) || return 1
-    is_empty "$child"
-)
-
 # Hold the whole disk against concurrent udev probes during partition writes.
 # Close fd 6 or exit the writer subshell to release it before verification.
 lock_disk() {
     exec 6<"$1" || exit 1
     flock -x -w 10 6 || fatal_error "Could not lock $1 for the Ventoy write."
 }
-
-# Debian's libparted waits for udev while our lock defers those same events.
-# Limit that wait to a poll only inside the locked installer. Forward all
-# other udevadm calls unchanged, then let the caller verify the real disk.
-bound_udev_wait() {
-    command_exists udevadm || return 0
-    ventoy_udevadm=$(command -v udevadm) || exit 1
-    case $ventoy_udevadm in /*) ;; *) fatal_error 'Expected an absolute udevadm path.' ;; esac
-    export ventoy_udevadm
-    udev_bin=$(realpath -e -- "$1")/bin || exit 1
-    mkdir -m 700 -- "$udev_bin" || exit 1
-    cat > "$udev_bin/udevadm" <<'UDEV' || exit 1
-#!/bin/sh
-if [ "$#" = 1 ] && [ "$1" = settle ]; then
-    export SYSTEMD_LOG_LEVEL=crit
-    set -- settle --timeout=0
-fi
-exec "$ventoy_udevadm" "$@"
-UDEV
-    chmod 700 "$udev_bin/udevadm" || exit 1
-    export PATH="$udev_bin:$PATH"
-}
-
-# Preview the selected whole USB. Only an explicit erase can install GPT and mount it.
-initialize_ventoy() (
-    set -e
-    by_id=$1
-    { str_eq "$uid" 0 && matches_pattern "$by_id" '^/dev/disk/by-id/usb-[A-Za-z0-9_.:+-]+$' &&
-       ! matches_pattern "$by_id" '^.*-part[0-9]+$' && [ -L "$by_id" ]; } ||
-        fatal_error 'Initialization requires root and the USB whole-disk /dev/disk/by-id/usb-* link.'
-    disk=$(realpath -e -- "$by_id")
-    { matches_pattern "$disk" '^/dev/[A-Za-z0-9_-]+$' && [ -b "$disk" ] &&
-       str_eq "$(lsblk -ndo TYPE -- "$disk")" 'disk' && str_eq "$(lsblk -ndo TRAN -- "$disk")" 'usb' &&
-       str_eq "$(blockdev --getro "$disk")" 0 && str_eq "$(blockdev --getss "$disk")" 512; } ||
-        fatal_error 'Expected a writable USB disk with 512-byte logical sectors.'
-    sequence=$(blockdev --getdiskseq "$disk")
-    report=$(printf '%s' "$by_id" | sha256sum)
-    exec 7>>"/run/ventoy-init-${report%% *}.lock"
-    flock -n 7 || fatal_error 'Another initialization is running for this USB.'
-
-    # Recheck the by-id link, disk generation, consumers and mountpoint immediately before erase.
-    safe_to_install() (
-        live_id=$(realpath -e -- "$by_id") || return 1
-        live_sequence=$(blockdev --getdiskseq "$disk") || return 1
-        str_eq "$live_id" "$disk" && str_eq "$live_sequence" "$sequence" &&
-           empty_directory "$root" &&
-            ! findmnt -rn -M "$root" >/dev/null || return 1
-        rows=$(lsblk -nrpo NAME,TYPE,MAJ:MIN -- "$disk") || return 1
-        is_non_empty "$rows" || return 1
-        swaps=$(swapon --noheadings --raw --show=NAME) || return 1
-        ids=''
-        while read -r node type identifier; do
-            { str_eq "$type" 'disk' || str_eq "$type" 'part'; } || return 1
-            matches_pattern "$identifier" '^[0-9]+:[0-9]+$' && empty_directory "/sys/dev/block/$identifier/holders/" ||
-                return 1
-            if printf '%s\n' "$swaps" | grep -Fx -- "$node" >/dev/null; then return 1; fi
-            ids="$ids $identifier"
-        done <<EOF
-$rows
-EOF
-        mounts=$(disk_mounts "$ids") || return 1
-        is_empty "$mounts" || return 1
-        # The upstream installer identifies mounts by device-name prefix.
-        for node in /sys/class/block/"${disk##*/}"*; do
-            printf '%s\n' "$rows" | awk -v path="/dev/${node##*/}" '$1 == path { found=1 } END { exit !found }' || return 1
-        done
-    )
-
-    safe_to_install ||
-        fatal_error 'The USB is in use, its identity changed, or the mountpoint is occupied.'
-    lsblk -dn -o PATH,SIZE,MODEL,SERIAL -- "$disk" >&2
-    if ! is_true "$erase"; then
-        printf 'Preview only. Add --erase to replace the partition table on %s.\n' "$by_id" >&2
-        exit 0
-    fi
-
-    for node in parted mkfs.vfat tar xz mount blkid; do
-        command_exists "$node" ||
-            fatal_error "Initialization requires $node (the parted and dosfstools packages on Debian/PVE)."
-    done
-    workspace=$(mktemp -d -- "${TMPDIR:-/var/tmp}/ventoy-init.XXXXXXXX")
-    trap 'rm -rf -- "$workspace"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM HUP
-    release=$(ventoy_release) || fatal_error 'Could not resolve an official Ventoy release with SHA-256.'
-    read -r version bytes checksum url <<EOF
-$release
-EOF
-    fetch_ventoy_package "$workspace" "$version" "$bytes" "$checksum" "$url"
-    package=$workspace/ventoy-$version
-    (
-        lock_disk "$disk"
-        safe_to_install ||
-            fatal_error 'The USB or mountpoint changed during release verification.'
-        bound_udev_wait "$workspace"
-        cd -- "$package" || exit 1
-        printf 'y\ny\n' | LC_ALL=C sh ./Ventoy2Disk.sh -i -g -s "$disk"
-    ) >&2 || fatal_error 'Ventoy setup stopped. Inspect the USB before retrying.'
-
-    # Closing the disk may rescan both partitions. Wait for their signatures too.
-    if command_exists udevadm; then
-        udevadm settle --timeout=10 || debug 'Checking the USB directly while other udev events may be pending.'
-    fi
-    for attempt in 1 2 3 4 5 6 7 8 9 10; do
-        debug "Checking partition visibility (attempt $attempt)"
-        { str_eq "$(realpath -e -- "$by_id")" "$disk" && str_eq "$(blockdev --getdiskseq "$disk")" "$sequence"; } ||
-            fatal_error 'The USB changed during setup.'
-        rows=$(lsblk -nrpo NAME,TYPE,PARTN -- "$disk")
-        data=$(printf '%s\n' "$rows" | awk '$2 == "part" && $3 == 1 { print $1 }')
-        efi=$(printf '%s\n' "$rows" | awk '$2 == "part" && $3 == 2 { print $1 }')
-        if [ -b "$data" ] && [ -b "$efi" ] &&
-           str_eq "$(blkid -p -s PTTYPE -o value -- "$disk")" 'gpt' &&
-           str_eq "$(blkid -p -s TYPE -o value -- "$data")" 'exfat' &&
-           str_eq "$(blkid -p -s LABEL -o value -- "$efi")" 'VTOYEFI'; then break; fi
-        if eq "$attempt" 10; then fatal_error 'Could not verify the new Ventoy partitions.'; fi
-        sleep 1
-    done
-    report=$(cd -- "$package" && LC_ALL=C sh ./Ventoy2Disk.sh -l "$disk")
-    printf '%s\n' "$report" | grep -Eq 'Secure Boot Support[[:space:]]*:[[:space:]]*YES' ||
-        fatal_error 'Ventoy did not report Secure Boot support enabled after setup.'
-    new_partition=$(blkid -p -s PART_ENTRY_UUID -o value -- "$data")
-    matches_pattern "$new_partition" "$partition_pattern" && empty_directory "$root" &&
-        ! findmnt -rn -M "$root" >/dev/null || exit 1
-    mount -t exfat -o nosuid,nodev,noexec -- "$data" "$root"
-    str_eq "$(findmnt -n -M "$root" -o SOURCE)" "$data" || exit 1
-    mkdir -p -- "$root/ventoy"
-    printf '%s\n' "$secure_boot_policy" > "$root/ventoy/ventoy.json"
-    if str_ne "$layout_mode" 'flat'; then mkdir -p -- "$root/iso-files" "$root/qcow2-files"; fi
-    sync -f "$root"
-    assert_media "$new_partition"
-    printf 'Initialized Ventoy %s. Data partition PARTUUID is %s.\n' "$version" "$new_partition" >&2
-    printf '%s\n' "$new_partition"
-)
 
 # Reject outstanding transactions that require manual recovery.
 check_recovery_state() (
@@ -563,7 +555,7 @@ EOF
            str_eq "$(blkid -p -s PART_ENTRY_UUID -o value -- "$efi")" "$efi_partition" &&
            str_eq "$(blkid -p -s UUID -o value -- "$data")" "$media_uuid"
     )
-    workspace=$(mktemp -d -- "${TMPDIR:-/var/tmp}/ventoy-boot.XXXXXXXX") || exit 1
+    workspace=$(mktemp -d -- "${TMPDIR:-/tmp}/ventoy-boot.XXXXXXXX") || exit 1
     # Called indirectly by the EXIT trap to restore the mount state and retain
     # recovery evidence after a failed or interrupted update.
     # shellcheck disable=SC2317,SC2329
@@ -746,7 +738,7 @@ resolve_windows_esd() (
         error 'Windows ESD discovery requires bsdtar, python3, and openssl.'
         exit 1
     fi
-    workspace=$(mktemp -d -- "${TMPDIR:-/var/tmp}/ventoy-mct.XXXXXXXX") || exit 1
+    workspace=$(mktemp -d -- "${TMPDIR:-/tmp}/ventoy-mct.XXXXXXXX") || exit 1
     trap 'rm -f -- "$workspace/products.xml" "$workspace/products.cab" "$workspace/microsoft-root.crt" "$workspace/microsoft-root.pem"; rmdir -- "$workspace"' EXIT
     fetch --max-time 20 --max-filesize 16384 --output "$workspace/microsoft-root.crt" \
         'https://www.microsoft.com/pki/certs/MicRooCerAut2011_2011_03_22.crt' || exit 1
@@ -1110,7 +1102,7 @@ assert_image_destination() (
 
 # Validate the partial against URL, length, algorithm, digest and inode.
 # $6 identifies conversion storage. The apply_image trap reads resume_owned and keep_partial.
-resume_download() {
+prepare_resume() {
     source=$1 url=$2 bytes=$3 algorithm=$4 checksum=$5
     resume_marker=$source.owner
     if [ ! -e "$source" ] && [ ! -L "$source" ] && [ ! -e "$resume_marker" ] && [ ! -L "$resume_marker" ]; then
@@ -1139,17 +1131,29 @@ resume_download() {
         error "Insufficient space in resume directory $state_dir."
         exit 1
     fi
-    if lt "$actual" "$bytes"; then
-        if ! fetch_verified_source --retry 0 --max-time 7200 --max-filesize "$bytes" --continue-at - --output "$source" "$url"; then
-            actual=$(stat -c %s -- "$source")
-            if gt "$actual" 0 && le "$actual" "$bytes"; then
-                keep_partial=true
-                warn "Download interrupted. Kept owned partial: $source"
-            fi
-            exit 1
-        fi
-    fi
 }
+
+# Resume only a growing host file, within this invocation. Even if the
+# transport reports an error at EOF, stage_source must verify the full SHA.
+download_source() (
+    url=$1 bytes=$2 source=$3
+    before=$(stat -c %s -- "$source") || return 1
+    resumes=0
+    while lt "$before" "$bytes"; do
+        fetch_verified_source --retry 0 --max-time 7200 --max-filesize "$bytes" \
+            --continue-at - --output "$source" "$url" || :
+        after=$(stat -c %s -- "$source") || return 1
+        if ge "$after" "$bytes"; then return 0; fi
+        if le "$after" "$before" || ge "$resumes" 3; then
+            error "Download stopped at $after of $bytes bytes after $resumes resumes."
+            return 1
+        fi
+        resumes=$((resumes + 1))
+        warn "Resuming at $after of $bytes bytes ($resumes/3)."
+        before=$after
+    done
+    return 0
+)
 
 # Set source to a host copy or download and verify it before any conversion.
 stage_source() {
@@ -1157,14 +1161,24 @@ stage_source() {
     source=$workspace/source.part
     if { str_eq "$url" 'local-win11' || str_eq "$url" 'local-artifact'; }; then
         cp -- "$local_file" "$source"
-    elif str_eq "${VENTOY_REFRESH_RESUME:-0}" 1; then
-        source=$backup.download.part
-        resume_download "$source" "$url" "$bytes" "$algorithm" "$checksum" "$workspace"
     else
-        fetch_verified_source --max-time 7200 --max-filesize "$bytes" --output "$source" "$url"
+        if str_eq "${VENTOY_REFRESH_RESUME:-0}" 1; then
+            source=$backup.download.part
+            prepare_resume "$source" "$url" "$bytes" "$algorithm" "$checksum" "$workspace"
+        else
+            : > "$source"
+        fi
+        if ! download_source "$url" "$bytes" "$source"; then
+            if is_non_empty "$resume_owned" && [ -s "$source" ]; then
+                keep_partial=true
+                warn "Download interrupted. Kept owned partial: $source"
+            fi
+            exit 77
+        fi
     fi
     if str_ne "$(stat -c %s -- "$source")" "$bytes" || ! matches_hash "$algorithm" "$checksum" "$source"; then
-        fatal_error 'Publisher checksum or size verification failed.'
+        error 'Publisher checksum or size verification failed.'
+        exit 76
     fi
 }
 
@@ -1240,9 +1254,9 @@ publish_image() (
     mkdir -p -- "$(dirname -- "$target")"
     partial=$(reserve_partial "$target" "$backup")
     assert_media
-    cat -- "$image" > "$partial"
-    matches_hash "$algorithm" "$new_hash" "$partial"
-    sync -f "$partial"
+    cat -- "$image" > "$partial" || exit 74
+    sync -f "$partial" || exit 74
+    matches_hash "$algorithm" "$new_hash" "$partial" || exit 75
     assert_media
     mv -fT -- "$partial" "$target"
     sync -f "$target"
@@ -1264,7 +1278,7 @@ apply_image() (
     target=$6 legacy=$7 legacy_checksum=$8 backup=$9 local_file=${10} locked_source=${11}
     resume_owned='' keep_partial=false resume_marker=''
     marker_tmp=$backup.owner.new publish_tmp=$backup.publish.new
-    staging=$(realpath -e -- "${TMPDIR:-/var/tmp}")
+    staging=$(realpath -e -- "${TMPDIR:-/tmp}")
     str_ne "$(stat -Lc %d -- "$staging")" "$(stat -c %d -- "$root")" ||
         fatal_error 'Host scratch space must be outside the USB.'
     conversion_bytes=$(conversion_space "$transform")
@@ -1321,6 +1335,45 @@ apply_image() (
     fi
     remove_verified_legacy "$target" "$legacy" "$algorithm" "$legacy_checksum"
     recover_rollback "$target" "$legacy" "$backup"
+)
+
+# Append only a sanitized summary, never a download URL or command output.
+# A missing or changed USB must not redirect a diagnostic onto the host.
+log_image_failure() (
+    assert_media || return 1
+    logfile=$root/ventoy-updater.log
+    [ ! -L "$logfile" ] && { [ ! -e "$logfile" ] || is_file "$logfile"; } || return 1
+    printf '%s image="%s" attempts=%s status=%s reason="%s"\n' \
+        "$(date -u +%FT%TZ)" "${1##*/}" "$2" "$3" "$4" >> "$logfile" &&
+        sync -f "$logfile"
+)
+
+# Retry only transfer integrity failures after the transaction trap has
+# completed cleanup and rollback. A stalled transfer has its own resume budget.
+apply_with_retry() (
+    for attempt in 1 2; do
+        # An if/|| around the worker would disable errexit in nested functions.
+        set +e
+        ( set -e; apply_image "$@" )
+        result=$?
+        set -e
+        case $result in
+            0) return 0 ;;
+            74) reason='USB copy or flush failed' ;;
+            75) reason='USB checksum mismatch' ;;
+            76) reason='publisher checksum or size mismatch' ;;
+            77) reason='download stalled or resume limit reached'; break ;;
+            *) reason='image transaction failed, see host diagnostics'; break ;;
+        esac
+        if eq "$attempt" 1; then
+            warn "$6: $reason. Retrying once."
+            assert_media
+        fi
+    done
+    error "$6: $reason."
+    log_image_failure "$6" "$attempt" "$result" "$reason" ||
+        warn 'Could not record the failure on the expected USB.'
+    exit "$result"
 )
 
 # Find a matching artifact in the trusted reference tree for exact replay.
@@ -1659,7 +1712,7 @@ EOF
         ')
     fi
     matches_pattern "$bytes" '^[1-9][0-9]{0,11}$' || { error "Unknown image size for $name."; return 1; }
-    apply_image "$url" "$bytes" "$algorithm" "$checksum" "$transform" "$target" "$legacy" "$legacy_checksum" "$backup" "$local_file" "$lock_source"
+    apply_with_retry "$url" "$bytes" "$algorithm" "$checksum" "$transform" "$target" "$legacy" "$legacy_checksum" "$backup" "$local_file" "$lock_source"
     printf 'Updated: %s (%s)\n' "$target" "$name"
 }
 
@@ -1739,7 +1792,15 @@ EOF
 doctor() (
     media_rows=$1
     failed=0 extra=0 largest=0
-    set -- curl findmnt flock sha256sum sha512sum df stat sync mktemp awk sed grep sort cmp
+    set -- curl sha256sum sha512sum df stat sync mktemp awk sed grep sort cmp
+    if str_eq "$platform" Darwin; then
+        set -- "$@" diskutil
+    else
+        set -- "$@" findmnt flock
+    fi
+    if is_non_empty "$bootloader"; then
+        set -- "$@" lsblk blkid blockdev mount umount tar gzip xz
+    fi
     if is_true "$locked"; then
         check_tools "$@" || failed=1
         preflight_locked_init "$media_rows" || failed=1
@@ -1747,25 +1808,30 @@ doctor() (
     else
         live_requirements "$media_rows" "$@" || failed=1
     fi
-    if [ ! -w '/run/lock' ]; then error "Cannot create refresh locks in /run/lock."; failed=1; fi
-    scratch=${TMPDIR:-/var/tmp}
+    if [ ! -w "$lock_home" ]; then error "Cannot create refresh locks in $lock_home."; failed=1; fi
+    scratch=${TMPDIR:-/tmp}
     doctor_space "$scratch" "$((536870912 + largest + extra))" || failed=1
-    state_parent=${VENTOY_REFRESH_STATE_DIR:-/var/lib/ventoy-refresh}
+    state_parent=$state_home
     if is_non_empty "$partition"; then
         assert_media || return 1
         state_dir=$state_parent/$partition
-        doctor_space "$root" 536870912 || failed=1
+        # A smaller replacement can restore the reserve on a nearly full USB.
+        # Check access here and let reserve_usb_space account for the old file.
+        usb_minimum=536870912
+        if is_true "$routine"; then usb_minimum=0; fi
+        doctor_space "$root" "$usb_minimum" || failed=1
         if { [ -e "$state_dir" ] || [ -L "$state_dir" ]; }; then
             private_state || { error "Insecure state directory: $state_dir"; failed=1; }
             state_parent=$state_dir
         fi
         require_no_boot_recovery || failed=1
-        check_recovery_state || failed=1
+        # Apply reconciles interrupted publications and owned downloads under lock.
+        if str_ne "$mode" --apply; then check_recovery_state || failed=1; fi
     fi
     state_parent=$(existing_directory "$state_parent")
     doctor_space "$state_parent" 536870912 || failed=1
     if is_non_empty "$partition"; then
-        for host_dir in "$scratch" "$state_parent" "$script_dir"; do
+        for host_dir in "$scratch" "$state_parent"; do
             if str_eq "$(stat -Lc %d -- "$host_dir")" "$(stat -Lc %d -- "$root")"; then
                 error "Expected host storage outside the USB: $host_dir"
                 failed=1
@@ -1840,11 +1906,6 @@ load_config() {
         config=$(read_manifest)
         rows=$(manifest_rows "$config")
         manifest_fingerprint=$(printf '%s\n' "$config" | jq -er '."manifest-sha256"')
-        # With --init the empty mountpoint still belongs to the host filesystem.
-        if { str_ne "$mode" '--init' && { is_true "$locked" || str_eq "$mode" '--write-lock'; }; }; then
-            str_ne "$(stat -Lc %d -- "$script_dir")" "$(stat -Lc %d -- "$root")" ||
-                fatal_error "Use a trusted host directory for the lockfile."
-        fi
         if is_true "$locked"; then lock=$(read_lock); fi
         layout_mode=$(printf '%s\n' "$config" | jq -r 'if any(.images[]; .file | ascii_downcase | endswith(".iso") | not) then "split" else "flat" end')
     fi
@@ -1853,10 +1914,23 @@ load_config() {
 # Serialize writers by partition and keep rollback state off removable storage.
 prepare_state() {
     if str_ne "$mode" '--check'; then
-        exec 9>>"/run/lock/ventoy-refresh-$partition.lock"
-        flock -n 9 || fatal_error 'Another refresh is running.'
+        lock_path=$lock_home/ventoy-refresh-$partition.lock
+        [ ! -L "$lock_path" ] || fatal_error "Unexpected lock symlink at $lock_path"
+        if [ ! -e "$lock_path" ]; then
+            (umask 022; set -C; : >"$lock_path") 2>/dev/null || :
+        fi
+        if [ ! -f "$lock_path" ] || [ -L "$lock_path" ]; then
+            fatal_error "Cannot create lock: $lock_path"
+        fi
+        exec 9<"$lock_path"
+        if str_eq "$platform" Darwin; then
+            python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' ||
+                fatal_error 'Could not lock the partition.'
+        else
+            flock -n 9 || fatal_error 'Another refresh is running.'
+        fi
     fi
-    state_dir=${VENTOY_REFRESH_STATE_DIR:-/var/lib/ventoy-refresh}/$partition
+    state_dir=$state_home/$partition
     if { str_eq "$mode" '--apply' || str_eq "$mode" '--update-ventoy'; }; then
         state_parent=$(existing_directory "$(dirname -- "$state_dir")")
         str_ne "$(stat -Lc %d -- "$state_parent")" "$(stat -Lc %d -- "$root")" ||
@@ -1892,6 +1966,11 @@ select_layout() {
     fi
 }
 
+# Keep routine preflight quiet unless verbose. Diagnostics remain on stderr.
+check_update_inputs() {
+    if is_true "$verbose"; then doctor "$rows"; else doctor "$rows" >/dev/null; fi
+}
+
 # Finish recovery before comparing sources. Publish a lock only after all rows pass.
 maintain_images() {
     if str_eq "$mode" '--write-lock'; then
@@ -1900,7 +1979,10 @@ maintain_images() {
         lock_stage=''
         trap 'rm -f -- "$lock_rows" "${lock_stage:-}"' EXIT
     fi
-    if str_eq "$mode" '--apply'; then visit_media recover "$rows"; fi
+    if str_eq "$mode" '--apply'; then
+        visit_media recover "$rows"
+        if is_true "$routine"; then check_update_inputs; fi
+    fi
     deferred_rows=''
     visit_media refresh "$rows"
     if is_non_empty "$deferred_rows"; then
@@ -1925,10 +2007,194 @@ maintain_images() {
     fi
 }
 
+# Offer whole USB disks only. Never default to the first disk.
+choose_install_target() {
+    if ! eq "$uid" 0 || [ ! -t 0 ]; then
+        fatal_error 'Use sudo on Linux with a terminal or supply MOUNTPOINT and the whole USB by-id link for preview.'
+    fi
+    set --
+    for link in /dev/disk/by-id/usb-*; do
+        if [ ! -L "$link" ] || [ ! -b "$link" ]; then continue; fi
+        str_eq "$(lsblk -ndo TYPE -- "$link")" disk || continue
+        set -- "$@" "$link"
+        printf '%s) %s\n' "$#" "$link" >&2
+        lsblk -dn -o PATH,SIZE,MODEL,SERIAL -- "$link" >&2
+    done
+    gt "$#" 0 || fatal_error 'No USB disks with stable by-id links found.'
+    printf 'Select a USB number (Enter cancels): ' >&2
+    IFS= read -r choice || exit 1
+    index=0
+    install_disk=''
+    for link do
+        index=$((index + 1))
+        if str_eq "$index" "$choice"; then install_disk=$link; break; fi
+    done
+    is_non_empty "$install_disk" || fatal_error 'No USB selected.'
+    printf 'Existing empty mount directory [/mnt/ventoy-usb]: ' >&2
+    IFS= read -r install_root || exit 1
+    install_root=${install_root:-/mnt/ventoy-usb}
+}
+
+# Require a live operator to identify the exact disk after its safety checks.
+confirm_install() {
+    [ -t 0 ] || return 1
+    printf 'ALL DATA on %s will be erased.\nType %s to proceed: ' "$1" "${1##*/}" >&2
+    IFS= read -r confirmation && str_eq "$confirmation" "${1##*/}"
+}
+
+# Distinguish an empty directory from a failed inspection before an erase.
+empty_directory() (
+    is_dir "$1" || return 1
+    child=$(find "$1" -mindepth 1 -maxdepth 1 -print -quit) || return 1
+    is_empty "$child"
+)
+
+# Debian's libparted waits for udev while our lock defers those same events.
+# Limit that wait to a poll only inside the locked installer. Forward all
+# other udevadm calls unchanged, then let the caller verify the real disk.
+bound_udev_wait() {
+    command_exists udevadm || return 0
+    ventoy_udevadm=$(command -v udevadm) || exit 1
+    case $ventoy_udevadm in /*) ;; *) fatal_error 'Expected an absolute udevadm path.' ;; esac
+    export ventoy_udevadm
+    udev_bin=$(realpath -e -- "$1")/bin || exit 1
+    mkdir -m 700 -- "$udev_bin" || exit 1
+    cat > "$udev_bin/udevadm" <<'UDEV' || exit 1
+#!/bin/sh
+if [ "$#" = 1 ] && [ "$1" = settle ]; then
+    export SYSTEMD_LOG_LEVEL=crit
+    set -- settle --timeout=0
+fi
+exec "$ventoy_udevadm" "$@"
+UDEV
+    chmod 700 "$udev_bin/udevadm" || exit 1
+    export PATH="$udev_bin:$PATH"
+}
+
+# Preview the selected whole USB. Only an explicit erase can install GPT and mount it.
+initialize_ventoy() (
+    set -e
+    by_id=$1
+    { str_eq "$uid" 0 && matches_pattern "$by_id" '^/dev/disk/by-id/usb-[A-Za-z0-9_.:+-]+$' &&
+       ! matches_pattern "$by_id" '^.*-part[0-9]+$' && [ -L "$by_id" ]; } ||
+        fatal_error 'Initialization requires root and the USB whole-disk /dev/disk/by-id/usb-* link.'
+    disk=$(realpath -e -- "$by_id")
+    { matches_pattern "$disk" '^/dev/[A-Za-z0-9_-]+$' && [ -b "$disk" ] &&
+       str_eq "$(lsblk -ndo TYPE -- "$disk")" 'disk' && str_eq "$(lsblk -ndo TRAN -- "$disk")" 'usb' &&
+       str_eq "$(blockdev --getro "$disk")" 0 && str_eq "$(blockdev --getss "$disk")" 512; } ||
+        fatal_error 'Expected a writable USB disk with 512-byte logical sectors.'
+    sequence=$(blockdev --getdiskseq "$disk")
+    report=$(printf '%s' "$by_id" | sha256sum)
+    exec 7>>"/run/ventoy-init-${report%% *}.lock"
+    flock -n 7 || fatal_error 'Another initialization is running for this USB.'
+
+    # Recheck the by-id link, disk generation, consumers and mountpoint immediately before erase.
+    safe_to_install() (
+        live_id=$(realpath -e -- "$by_id") || return 1
+        live_sequence=$(blockdev --getdiskseq "$disk") || return 1
+        str_eq "$live_id" "$disk" && str_eq "$live_sequence" "$sequence" &&
+           empty_directory "$root" &&
+            ! findmnt -rn -M "$root" >/dev/null || return 1
+        disk_rows=$(lsblk -nrpo NAME,TYPE,MAJ:MIN -- "$disk") || return 1
+        is_non_empty "$disk_rows" || return 1
+        swaps=$(swapon --noheadings --raw --show=NAME) || return 1
+        ids=''
+        while read -r node type identifier; do
+            { str_eq "$type" 'disk' || str_eq "$type" 'part'; } || return 1
+            matches_pattern "$identifier" '^[0-9]+:[0-9]+$' && empty_directory "/sys/dev/block/$identifier/holders/" ||
+                return 1
+            if printf '%s\n' "$swaps" | grep -Fx -- "$node" >/dev/null; then return 1; fi
+            ids="$ids $identifier"
+        done <<EOF
+$disk_rows
+EOF
+        mounts=$(disk_mounts "$ids") || return 1
+        is_empty "$mounts" || return 1
+        # The upstream installer identifies mounts by device-name prefix.
+        for node in /sys/class/block/"${disk##*/}"*; do
+            printf '%s\n' "$disk_rows" | awk -v path="/dev/${node##*/}" '$1 == path { found=1 } END { exit !found }' || return 1
+        done
+    )
+
+    safe_to_install ||
+        fatal_error 'The USB is in use, its identity changed, or the mountpoint is occupied.'
+    lsblk -dn -o PATH,SIZE,MODEL,SERIAL -- "$disk" >&2
+    if ! is_true "$erase"; then
+        printf 'Preview only. No changes to %s.\n' "$by_id" >&2
+        exit 0
+    fi
+    confirm_install "$by_id" || fatal_error 'Installation cancelled.'
+
+    for node in parted mkfs.vfat tar xz mount blkid; do
+        command_exists "$node" ||
+            fatal_error "Initialization requires $node (the parted and dosfstools packages on Debian/PVE)."
+    done
+    workspace=$(mktemp -d -- "${TMPDIR:-/tmp}/ventoy-init.XXXXXXXX")
+    trap 'rm -rf -- "$workspace"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    release=$(ventoy_release) || fatal_error 'Could not resolve an official Ventoy release with SHA-256.'
+    read -r version bytes checksum url <<EOF
+$release
+EOF
+    fetch_ventoy_package "$workspace" "$version" "$bytes" "$checksum" "$url"
+    package=$workspace/ventoy-$version
+    (
+        lock_disk "$disk"
+        safe_to_install ||
+            fatal_error 'The USB or mountpoint changed during release verification.'
+        bound_udev_wait "$workspace"
+        cd -- "$package" || exit 1
+        printf 'y\ny\n' | LC_ALL=C sh ./Ventoy2Disk.sh -i -g -s "$disk"
+    ) >&2 || fatal_error 'Ventoy setup stopped. Inspect the USB before retrying.'
+
+    # Closing the disk may rescan both partitions. Wait for their signatures too.
+    if command_exists udevadm; then
+        udevadm settle --timeout=10 || debug 'Checking the USB directly while other udev events may be pending.'
+    fi
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        debug "Checking partition visibility (attempt $attempt)"
+        { str_eq "$(realpath -e -- "$by_id")" "$disk" && str_eq "$(blockdev --getdiskseq "$disk")" "$sequence"; } ||
+            fatal_error 'The USB changed during setup.'
+        disk_rows=$(lsblk -nrpo NAME,TYPE,PARTN -- "$disk")
+        data=$(printf '%s\n' "$disk_rows" | awk '$2 == "part" && $3 == 1 { print $1 }')
+        efi=$(printf '%s\n' "$disk_rows" | awk '$2 == "part" && $3 == 2 { print $1 }')
+        if [ -b "$data" ] && [ -b "$efi" ] &&
+           str_eq "$(blkid -p -s PTTYPE -o value -- "$disk")" 'gpt' &&
+           str_eq "$(blkid -p -s TYPE -o value -- "$data")" 'exfat' &&
+           str_eq "$(blkid -p -s LABEL -o value -- "$efi")" 'VTOYEFI'; then break; fi
+        if eq "$attempt" 10; then fatal_error 'Could not verify the new Ventoy partitions.'; fi
+        sleep 1
+    done
+    report=$(cd -- "$package" && LC_ALL=C sh ./Ventoy2Disk.sh -l "$disk")
+    printf '%s\n' "$report" | grep -Eq 'Secure Boot Support[[:space:]]*:[[:space:]]*YES' ||
+        fatal_error 'Ventoy did not report Secure Boot support enabled after setup.'
+    new_partition=$(blkid -p -s PART_ENTRY_UUID -o value -- "$data")
+    matches_pattern "$new_partition" "$partition_pattern" && empty_directory "$root" &&
+        ! findmnt -rn -M "$root" >/dev/null || exit 1
+    mount -t exfat -o nosuid,nodev,noexec -- "$data" "$root"
+    str_eq "$(findmnt -n -M "$root" -o SOURCE)" "$data" || exit 1
+    mkdir -p -- "$root/ventoy"
+    printf '%s\n' "$secure_boot_policy" > "$root/ventoy/ventoy.json"
+    if str_ne "$layout_mode" 'flat'; then mkdir -p -- "$root/iso-files" "$root/qcow2-files"; fi
+    sync -f "$root"
+    partition=$new_partition
+    assert_media
+    printf 'Initialized Ventoy %s. Data partition PARTUUID is %s.\n' "$version" "$new_partition" >&2
+    printf '%s\n' "$new_partition"
+)
+
 # Execute a single command after loading all helpers and registering the CLI.
 main() {
     parse_cli ${1+"$@"}
     info "Selected $mode"
+    if str_eq "$mode" --generate; then
+        python3 -I "$parser" "$manifest" --generate
+        exit_success 'Manifest created.'
+    fi
+    if str_eq "$mode" --init && is_true "$erase" && ! is_true "$locked" && [ ! -e "$manifest" ] && [ -t 0 ]; then
+        python3 -I "$parser" "$manifest" --generate
+    fi
     load_config
     if str_eq "$mode" '--doctor'; then doctor "$rows"; exit_success 'Preflight passed.'; fi
     if str_eq "$mode" '--validate'; then
@@ -1946,6 +2212,16 @@ main() {
         mode=--apply
     fi
     assert_media
+    if is_true "$routine"; then
+        if is_true "$want_deploy" && ! eq "$uid" 0; then
+            fatal_error 'Use sudo from a trusted host installation to schedule updates.'
+        fi
+        printf 'Selected %s (%s)\n' "$root" "$partition"
+        if is_empty "$bootloader"; then
+            warn 'Images only. To include Ventoy, run --update as root from a trusted Linux host.'
+        fi
+        if str_ne "$mode" --apply; then check_update_inputs; fi
+    fi
     if str_eq "$mode" '--install-cron'; then
         install_cron
         exit_success 'Cron configuration verified.'
@@ -1958,6 +2234,7 @@ main() {
     if is_non_empty "$bootloader"; then require_no_boot_recovery; fi
     select_layout
     maintain_images
+    if str_eq "$mode" --check && is_non_empty "$bootloader"; then update_ventoy --check-ventoy; fi
     exit_success "Finished $mode for $partition."
 }
 

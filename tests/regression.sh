@@ -72,6 +72,7 @@ echo "$*"
 EOF
 sed '/^main /,$d' ventoy-updater >probe
 cat >>probe <<'EOF'
+if confirm_install /dev/disk/by-id/usb-fixture </dev/null; then exit 1; fi
 (
     lock_disk coordination/disk
     if flock -s -n coordination/disk true; then exit 1; fi
@@ -100,9 +101,47 @@ invalid() {
     if [ "$status" != 2 ]; then cat failure.log >&2; echo "Expected usage error for $*" >&2; exit 1; fi
 }
 (cd / && cli -h) >help.txt
-for action in validate doctor check apply init write-lock check-ventoy update-ventoy install-cron locked erase with-bootloader; do
+# Keep first-use help short. Advanced operations stay in the reference.
+test "$(wc -l <help.txt)" -le 42
+for action in generate deploy update install dry-run verbose debug version help; do
     grep -qw -- "--$action" help.txt
 done
+if grep -Eq -- '--(apply|validate|init|erase|doctor|locked|check|with-bootloader)' help.txt; then exit 1; fi
+grep -q '████' help.txt
+grep -q 'Examples:' help.txt
+rm "$manifest"
+printf '1 2\nn\n' | reject cli -g
+test ! -e "$manifest"
+printf '99\n' | reject cli --generate
+printf '+\nrescue\nhttp://example.org/bad.iso\n' | reject cli --generate
+grep -q 'Use HTTPS' failure.log
+printf '6 +\nserver.iso\n%064d\nutility\nhttps://example.org/test.iso\nTest.iso\n%064d\ny\n' 1 2 | cli --generate
+cli --validate
+rm "$manifest"
+test ! -e "$manifest"
+printf '1,2 3 4 5\ny\n' | cli -g
+cli --validate
+cp "$manifest" generated
+reject cli --generate
+cmp "$manifest" generated
+rm "$manifest"
+printf '+\nrescue\n/srv/test.iso\nTest.iso\n%064d\ny\n' 0 | cli --generate
+cli --validate
+cp "$manifest.example" "$manifest"
+invalid -g -u
+invalid -g -d
+invalid -i -d
+reject cli -i -n "$lab" "$id"
+grep -q 'whole-disk' failure.log
+invalid --init "$media" "$id"
+invalid --update --erase "$media" "$id"
+invalid -u -i
+invalid -n -d
+invalid --update -u
+invalid --dry-run --apply
+invalid -u --locked
+cli >result.log
+cmp help.txt - <result.log
 cli --help >result.log
 cmp help.txt - <result.log
 cli --version >result.log
@@ -112,7 +151,7 @@ mv sh-helpers hidden
 reject cli --help
 grep -q 'readable sh-helpers' failure.log
 mv hidden sh-helpers
-invalid
+invalid --check
 invalid --unknown
 invalid --check "$media" "$id
 trailing"
@@ -139,6 +178,7 @@ grep -q '^Valid manifest' validation.out
 cli --validate
 for sources in '{}' '{proxmox-ve: {}, proxmox-ve: {}}' \
     "{proxmox-ve: {file: $(printf '%0252d' 0).iso}}" \
+    '{proxmox-ve: {file: con.iso}}' '{proxmox-ve: {file: Lpt2.backup.iso}}' \
     '{proxmox-ve: {approved-sha256: bad}}' '{debian-13-cloud: {file: Example.iso}}' \
     '{custom: {provider: pinned, url: "http://example.org/a", file: a.iso}}' \
     '{bad: {provider: sums, base: "https://example.org", selector: "[", file: a.iso}}' \
@@ -164,6 +204,106 @@ local_manifest() {
     printf "version: 2\nsources:\n  test: {provider: local, path: image, file: test.iso, approved-sha256: '%s'}\n" "$(fixture_hash image)" >"$manifest"
 }
 local_manifest
+# Discovery ignores internal disks and refuses ambiguity before writing.
+cat >bin/lsblk <<'EOF'
+#!/bin/sh
+cat "$lab/inventory"
+EOF
+chmod +x bin/lsblk
+inventory() {
+    jq -n --arg path "$media" --arg id "$id" --argjson count "$1" '
+        def disk($bus; $path): {type:"disk",tran:$bus,pttype:"gpt",children:[
+            {type:"part",fstype:"exfat",mountpoint:$path,partuuid:$id},
+            {type:"part",fstype:"vfat",label:"VTOYEFI"}]};
+        {blockdevices: ([disk("sata"; "/")] + [range($count) | disk("usb"; if .==0 then $path else "/tmp" end)])}
+    ' > inventory
+}
+inventory 0
+reject cli -u
+grep -q 'No mounted' failure.log
+inventory 2
+reject cli --update
+grep -q 'Several Ventoy' failure.log
+inventory 1
+# Exercise privileged routing without permitting disk or scheduler operations.
+# Expand mode and uid inside the test shell only.
+# shellcheck disable=SC2016
+sed -e '/^main /,$d' -e '/^    parse_cli /a\
+    if [ "$mode" = --apply ]; then uid=$(id -u); fi' ventoy-updater >route
+cat >>route <<'EOF'
+uid=0
+# Host-only utilities are intentionally unavailable inside some CI containers.
+lsblk() { "$lab/bin/lsblk"; }
+blockdev() { exit 1; }
+blkid() { exit 1; }
+update_ventoy() { echo "$1" >>"$lab/routes"; }
+install_cron() {
+    test "$routine" = true
+    test "$bootloader" = --with-bootloader
+    echo install >>"$lab/routes"
+}
+main "$@"
+EOF
+chmod +x route
+mock_usb_space() {
+    export usb_free="$1"
+cat >bin/df <<'EOF'
+#!/bin/sh
+for last do :; done
+if [ "$last" = "$media" ]; then
+    printf 'Filesystem blocks used available\nusb 1 0 %s\n' "$usb_free"
+else
+    exec "$real_df" "$@"
+fi
+EOF
+    chmod +x bin/df
+}
+# Start one byte below the USB reserve. A four-byte replacement needs
+# at least five reclaimable bytes. Never discard an undersized original.
+mock_usb_space 536870911
+printf old! >"$media/test.iso"
+run_script "$lab/route" -u -n
+run_script "$lab/route" -d
+test "$(cat "$media/test.iso")" = old!
+reject run_script "$lab/route" -u
+grep -q 'Insufficient USB space' failure.log
+test "$(cat "$media/test.iso")" = old!
+rm "$media/ventoy-updater.log"
+printf older >"$media/test.iso"
+run_script "$lab/route" --update
+cmp image "$media/test.iso"
+printf '%s\n' --check-ventoy install --update-ventoy | cmp - routes
+rm "$media/test.iso" route routes bin/df
+if [ "$(id -u)" != 0 ]; then
+    cli --update --dry-run
+    cli -n
+    test ! -e "$media/test.iso"
+    cli -u
+    cmp image "$media/test.iso"
+    rm "$media/test.iso"
+    reject cli -d
+    grep -q 'trusted host' failure.log
+fi
+inventory 2
+# Reproduce a portable install on noexec media. Use the same trusted
+# fixture bytes for a manual run. Scheduling and locks must stay off USB.
+mkdir "$media/portable"
+cp ventoy-updater ventoy-manifest.py sh-helpers "$manifest" image "$media/portable/"
+portable() { sh "$media/portable/ventoy-updater" "$media" "$id" "$@"; }
+if [ "$(id -u)" != 0 ]; then
+    portable --doctor
+    sh "$media/portable/ventoy-updater" --update
+    cmp image "$media/test.iso"
+    rm "$media/test.iso"
+else
+    reject portable --apply
+fi
+reject portable --install-cron
+reject portable --write-lock
+reject portable --apply --with-bootloader
+reject portable --check --locked
+rm -rf "$media/portable"
+rm bin/lsblk inventory
 cli --check "$media" ABCD-1234
 # Matching artifact bytes alone never authorize moving a legacy file.
 cp image "$media/old.iso"
@@ -203,18 +343,18 @@ test -z "$(ls -A scratch)"
 local_manifest
 reject run --check --locked
 # Force the backup path and interrupt publication after reclaiming USB space.
-cat >bin/df <<'EOF'
-#!/bin/sh
-for last do :; done
-if [ "$last" = "$media" ]; then
-    printf 'Filesystem blocks used available\nusb 1 0 536870912\n'
-else
-    exec "$real_df" "$@"
-fi
-EOF
+mock_usb_space 536870912
 cat >bin/cat <<'EOF'
 #!/bin/sh
-case ${2:-} in */source.part) exit 1 ;; esac
+case ${2:-} in
+    */source.part)
+        if [ -e "$lab/corrupt-once" ]; then
+            rm "$lab/corrupt-once"
+            echo corrupt
+            exit 0
+        fi
+        [ -e "$lab/recover" ] || exit 1 ;;
+esac
 exec "$real_cat" "$@"
 EOF
 chmod +x bin/df bin/cat
@@ -231,8 +371,13 @@ reject run --apply
 grep -q 'Restored previous image' failure.log
 grep -qx previous "$media/test.iso"
 test ! -e "$media/test.iso.part"
-rm bin/cat
-run --apply
+grep -q 'attempts=2 status=74' "$media/ventoy-updater.log"
+rm "$media/ventoy-updater.log"
+touch corrupt-once recover
+run --apply 2>retry.log
+grep -q 'USB checksum mismatch' retry.log
+test ! -e "$media/ventoy-updater.log"
+rm bin/cat recover
 rm bin/df
 cmp image "$media/test.iso"
 cli --doctor
@@ -349,10 +494,10 @@ printf 'version: 2\nsources:\n  talos-amd64: {file: Test.qcow2}\n' >"$manifest"
 mkdir limited empty
 # posh uses external printf even when the harness has a shell builtin.
 ln -s /usr/bin/printf limited/printf
-for tool in id stat dirname realpath tr grep sed cut awk cat date python3 jq sha256sum sha512sum curl findmnt flock df sync mktemp sort cmp zstd sh readlink wc head tail; do
+for tool in id uname stat dirname realpath tr grep sed cut awk cat date python3 jq sha256sum sha512sum curl findmnt flock df sync mktemp sort cmp zstd sh readlink wc head tail; do
     ln -s "$(command -v "$tool")" "limited/$tool"
 done
-PATH=$lab/limited reject cli --init --erase "$lab/empty" "$lab/no-device"
+PATH=$lab/limited reject cli --install "$lab/empty" "$lab/no-device"
 grep -F 'Missing command: qemu-img' failure.log
 # Check the production space guard without requiring a large CI filesystem.
 # Only this 8 KiB conversion uses the synthetic scratch-space report.
@@ -375,6 +520,22 @@ case "$last" in
     https://github.com/siderolabs/talos/releases/download/v1.2.3/metal-amd64.raw.zst)
         args=" $* "
         while [ "$1" != --output ]; do shift; done
+        echo attempt >> "$lab/attempts"
+        if [ -e "$lab/corrupt" ]; then
+            test ! -s "$2" || exit 1
+            tr '\000' x < "$lab/raw.zst" > "$2"
+            exit 0
+        fi
+        if [ -e "$lab/progress" ]; then
+            case "$args" in *" --continue-at - "*) ;; *) exit 1 ;; esac
+            offset=$(stat -c %s "$2")
+            if [ "$offset" -lt 3 ] || [ -e "$lab/limit" ]; then
+                dd if="$lab/raw.zst" bs=1 count=1 skip="$offset" status=none >> "$2"
+                exit 18
+            fi
+            tail -c "+$((offset + 1))" "$lab/raw.zst" >> "$2"
+            exit 0
+        fi
         if [ -e "$lab/interrupt" ]; then head -c 4 "$lab/raw.zst" >"$2"; exit 18; fi
         if [ -s "$2" ]; then
             [ "$(stat -c %s "$2")" = 4 ] || exit 1
@@ -401,10 +562,33 @@ forge
 grep -q 'Cannot lock' failure.log
 fixture_free=1073741824 reject run --apply
 grep -q 'Insufficient scratch space' failure.log
+# A bad complete payload gets one clean restart. Each growing partial
+# gets at most three range resumes. A stalled partial stops immediately.
+: >attempts
+touch corrupt
+VENTOY_REFRESH_RESUME=1 reject run --apply
+test "$(wc -l <attempts)" -eq 2
+grep -q 'attempts=2 status=76' "$media/ventoy-updater.log"
+test -z "$(find state -name '*.download.part*' -print -quit)"
+rm corrupt
+touch progress limit
+: >attempts
+reject run --apply
+test "$(wc -l <attempts)" -eq 4
+grep -q 'attempts=1 status=77' "$media/ventoy-updater.log"
+test -z "$(ls -A scratch)"
+rm limit "$media/ventoy-updater.log"
+: >attempts
+run --apply
+test "$(wc -l <attempts)" -eq 4
+test ! -e "$media/ventoy-updater.log"
+rm progress "$target"
+: >attempts
 touch interrupt
 export VENTOY_REFRESH_RESUME=1
 reject run --apply
 grep -q 'Kept owned partial' failure.log
+test "$(wc -l <attempts)" -eq 2
 rm interrupt
 # Shared scratch and state can cover conversion plus only the missing bytes.
 fixture_free=$((14 * 1073741824 + 536870912 + $(stat -c %s raw.zst) - 4))
@@ -415,7 +599,7 @@ unset VENTOY_REFRESH_RESUME
 qemu-img check -q -f qcow2 "$target"
 run --write-lock
 cp "$target" .
-VENTOY_LOCK_SOURCE=$lab PATH=$lab/limited reject cli --init --locked --erase "$lab/empty" "$lab/no-device"
+VENTOY_LOCK_SOURCE=$lab PATH=$lab/limited reject cli --install --locked "$lab/empty" "$lab/no-device"
 grep -F 'Media preflight passed' failure.log
 forge
 VENTOY_LOCK_SOURCE=$lab run --apply --locked
