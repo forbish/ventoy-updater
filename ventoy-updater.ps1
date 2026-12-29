@@ -1,12 +1,21 @@
 <#
 .SYNOPSIS
-Compare or refresh managed images on an existing Ventoy data partition.
+Update images on one Ventoy USB from a trusted Windows host.
 .DESCRIPTION
-Keep this command, ventoy-manifest.py and the manifest on a trusted host.
-Check is read-only. Apply stages and verifies one image at a time. Use
-Locked with Reference for exact copies of Linux-converted images. To
-recover a pending transaction, reconnect the original USB and run Apply
-as the same user. Never run this script from the target partition.
+Use -Update -DryRun to preview or -Update to refresh. The updater checks
+the manifest and the drive before writing. For Ventoy itself use Linux.
+.PARAMETER Update
+Refresh images on a mounted Ventoy USB.
+.PARAMETER DryRun
+Preview changes without writing to the drive.
+.PARAMETER Generate
+Create a starter YAML manifest without writing to USB.
+.PARAMETER Deploy
+Schedule weekly image updates with Task Scheduler.
+.PARAMETER Version
+Show the version.
+.PARAMETER Help
+Show common commands.
 .PARAMETER Action
 Validate checks the YAML. Doctor checks host requirements and optionally
 the USB. Check compares images. Apply refreshes the partition. WriteLock
@@ -24,18 +33,22 @@ VENTOY_LOCK_SOURCE. Ignored during live refresh.
 .PARAMETER Python
 Python executable with PyYAML available in isolated mode. Defaults to python.
 .EXAMPLE
-.\ventoy-updater.ps1 Validate
+.\ventoy-updater.ps1 -Update -DryRun
 .EXAMPLE
-.\ventoy-updater.ps1 Doctor -Locked
+.\ventoy-updater.ps1 -Update
 .EXAMPLE
-.\ventoy-updater.ps1 Check -DriveLetter I -PartitionId $id -Locked
-.EXAMPLE
-.\ventoy-updater.ps1 Apply -DriveLetter I -PartitionId $id -Locked -Reference G:\Images
+.\ventoy-updater.ps1 -Deploy
 #>
 
 #requires -Version 7.3
 [CmdletBinding()]
 param(
+    [Alias('u')][switch]$Update,
+    [Alias('n')][switch]$DryRun,
+    [Alias('d')][switch]$Deploy,
+    [Alias('g')][switch]$Generate,
+    [switch]$Version,
+    [Alias('h')][switch]$Help,
     [Parameter(Position=0)]
     [ValidateSet('Validate','Doctor','Check','Apply','WriteLock')]
     [string]$Action = 'Check',
@@ -223,6 +236,13 @@ function Test-VentoyPrevious($Path, $Snapshot) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -eq $Snapshot.checksum
 }
 
+# Leave the same free-space reserve for host copies as for downloads.
+function Copy-VentoyHostImage($Source, $Stage) {
+    $bytes = (Get-Item -LiteralPath $Source).Length
+    if ((Get-VentoySpace ([IO.Path]::GetDirectoryName($Stage))) -lt ($bytes + 512MB)) { throw 'Insufficient host space.' }
+    [IO.File]::Copy($Source,$Stage)
+}
+
 # Locate a local reference or stage a bounded HTTPS download on the host.
 function Save-VentoyImage($Plan, $Directory, $ReferenceRoot, $Stage) {
     $row = $Plan.Row
@@ -230,20 +250,45 @@ function Save-VentoyImage($Plan, $Directory, $ReferenceRoot, $Stage) {
     if ($ReferenceRoot) {
         foreach ($folder in '', 'iso-files', 'qcow2-files', 'ISO/Managed', 'Cluster/Managed') {
             $candidate = Join-Path $ReferenceRoot $folder $row.file
-            if ([IO.File]::Exists($candidate)) { return [IO.File]::Copy($candidate,$Stage) }
+            if ([IO.File]::Exists($candidate)) { return Copy-VentoyHostImage $candidate $Stage }
         }
     }
     if ($row.provider -eq 'local') {
-        return [IO.File]::Copy([IO.Path]::GetFullPath($row.selector,$Directory),$Stage)
+        return Copy-VentoyHostImage ([IO.Path]::GetFullPath($row.selector,$Directory)) $Stage
     }
     if ($row.provider -eq 'windows11' -and !$entry.converted -and $env:VENTOY_WINDOWS11_ISO) {
-        return [IO.File]::Copy($env:VENTOY_WINDOWS11_ISO,$Stage)
+        return Copy-VentoyHostImage $env:VENTOY_WINDOWS11_ISO $Stage
     }
     if ($entry.url -eq '-') { throw "Missing exact reference for $($row.file)" }
-    $limit = [IO.DriveInfo]::new($Stage).AvailableFreeSpace - 512MB
+    $limit = (Get-VentoySpace ([IO.Path]::GetDirectoryName($Stage))) - 512MB
     if ($limit -le 0 -or $entry.bytes -gt $limit) { throw 'Insufficient host space.' }
     if ($entry.bytes) { $limit = $entry.bytes }
-    $null = Invoke-VentoyFetch --max-filesize $limit --output $Stage $entry.url
+    Receive-VentoyImage $entry $Stage $limit
+}
+
+# Retry interrupted transfers only when curl appended data. The caller always
+# verifies the complete SHA, including a disconnect after the last byte.
+function Receive-VentoyImage($Entry, $Stage, $Limit) {
+    $before = 0
+    for ($resume = 0; $resume -le 3; $resume++) {
+        try {
+            $null = Invoke-VentoyFetch --retry 0 --max-time 7200 --max-filesize $Limit --continue-at - --output $Stage $Entry.url
+            return
+        } catch {
+            if (![IO.File]::Exists($Stage)) { throw }
+            $after = [IO.FileInfo]::new($Stage).Length
+            if ($Entry.bytes -and $after -eq $Entry.bytes) { return }
+            if ($after -le $before -or $resume -eq 3 -or $after -ge $Limit) { throw }
+            $before = $after
+        }
+    }
+}
+
+# Only verification failures and failed USB writes allow a fresh transaction.
+function Stop-VentoyTransfer($Reason) {
+    $failure = [IO.IOException]::new($Reason)
+    $failure.Data['VentoyRetry'] = $true
+    throw $failure
 }
 
 # Use exclusive creation and flush before validating either a host or USB copy.
@@ -294,7 +339,7 @@ function Get-VentoyPartialPath($Target, $Token) {
 function Repair-VentoyTransaction($Media, $Mode) {
     $path = Join-Path $Media.State 'pending.json'
     if (!(Test-Path -LiteralPath $path)) { return }
-    if ($Mode -ne 'Apply') { throw "Pending recovery at $path. Run Apply first." }
+    if ($Mode -ne 'Apply') { throw "Pending recovery at $path. Run -Update first." }
     $record = [IO.File]::ReadAllText($path) | ConvertFrom-Json -AsHashtable
     # A cloned GPT can present the same partition GUID on different hardware.
     if ($record['diskId'] -isnot [string] -or $record.diskId -cne $Media.Identity.DiskId) {
@@ -336,7 +381,7 @@ function Publish-VentoyImage($Media, $Plan, $Stage) {
     $target = $Plan.Target
     $entry = $Plan.Entry
     $old = $null
-    if (!(Test-VentoyImage $Stage $entry)) { throw "Source verification failed for $target" }
+    if (!(Test-VentoyImage $Stage $entry)) { Stop-VentoyTransfer 'Source verification failed.' }
     Assert-VentoyMedia $Media
     if ([IO.Path]::Exists("$target.part")) { throw "Inspect existing partial at $target.part" }
     $size = (Get-Item -LiteralPath $Stage).Length
@@ -354,6 +399,7 @@ function Publish-VentoyImage($Media, $Plan, $Stage) {
     $backup = Join-Path $Media.State "$($record.token).rollback"
     try {
         if ($reclaim) {
+            if ((Get-VentoySpace $Media.State) -lt ($old.bytes + 512MB)) { throw 'Insufficient host rollback space.' }
             Copy-VentoyFile $target $backup
             if (!(Test-VentoyPrevious $backup $old)) { throw 'Rollback verification failed.' }
             Assert-VentoyMedia $Media
@@ -361,8 +407,9 @@ function Publish-VentoyImage($Media, $Plan, $Stage) {
         }
         Assert-VentoyMedia $Media
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-        Copy-VentoyFile $Stage $partial
-        if (!(Test-VentoyImage $partial $entry)) { throw 'USB verification failed.' }
+        try { Copy-VentoyFile $Stage $partial }
+        catch [IO.IOException] { Stop-VentoyTransfer 'USB copy failed.' }
+        if (!(Test-VentoyImage $partial $entry)) { Stop-VentoyTransfer 'USB verification failed.' }
         if ($existing -and !$reclaim -and !(Test-VentoyPrevious $target $old)) { throw 'Destination changed.' }
         Assert-VentoyMedia $Media
         [IO.File]::Move($partial,$target,($existing -and !$reclaim))
@@ -374,24 +421,58 @@ function Publish-VentoyImage($Media, $Plan, $Stage) {
 # Return usable filesystem bytes for the data partition.
 function Get-VentoySpace($Root) { [IO.DriveInfo]::new($Root).AvailableFreeSpace }
 
-# Keep failed recovery evidence outside USB storage. Clean ordinary failures immediately.
-function Update-VentoyImage($Media, $Plan, $Directory, $ReferenceRoot) {
-    $scratch = [IO.Directory]::CreateTempSubdirectory("ventoy-$($Media.Id)-").FullName
-    $stage = Join-Path $scratch 'image'
+# Record a summary on the verified volume without exposing paths or signed URLs.
+function Write-VentoyFailure($Media, $Plan, $Attempt, $Reason) {
     try {
-        Save-VentoyImage $Plan $Directory $ReferenceRoot $stage
-        Publish-VentoyImage $Media $Plan $stage
-    } finally {
-        [IO.File]::Delete($stage)
-        [IO.Directory]::Delete($scratch)
+        Assert-VentoyMedia $Media
+        $path = Join-Path $Media.Root 'ventoy-updater.log'
+        $name = [IO.Path]::GetFileName($Plan.Target)
+        $stamp = [datetime]::UtcNow.ToString('u')
+        [IO.File]::AppendAllText($path, "$stamp image=`"$name`" attempts=$Attempt reason=`"$Reason`"`n")
+    } catch { Write-Warning 'Could not record the failure on the expected USB.' }
+}
+
+# Publish-VentoyImage repairs its journal before returning. Retry only after
+# successful recovery, with a fresh scratch directory and the same approved SHA.
+function Update-VentoyImage($Media, $Plan, $Directory, $ReferenceRoot) {
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        Assert-VentoyMedia $Media
+        $scratch = [IO.Directory]::CreateTempSubdirectory("ventoy-$($Media.Id)-").FullName
+        $stage = Join-Path $scratch 'image'
+        try {
+            Save-VentoyImage $Plan $Directory $ReferenceRoot $stage
+            Publish-VentoyImage $Media $Plan $stage
+            return
+        } catch {
+            $retry = $_.Exception.Data['VentoyRetry']
+            if ($retry -and $attempt -eq 1) { continue }
+            $reason = if ($retry) { $_.Exception.Message } else { 'Image transaction failed. See host diagnostics.' }
+            Write-VentoyFailure $Media $Plan $attempt $reason
+            throw
+        } finally {
+            [IO.File]::Delete($stage)
+            [IO.Directory]::Delete($scratch)
+        }
+    }
+}
+
+# Check live inputs only after any pending USB transaction has been repaired.
+function Assert-VentoyInputs($Config, $Directory) {
+    $null = Get-Command curl.exe
+    foreach ($row in $config.images) {
+        if ($row.transform -ne 'none' -or $row['download'] -eq 'esd') { throw "Use Linux to convert $($row.file), or run -Update -Locked with a prepared reference." }
+        if ($row.provider -eq 'local' -and !(Test-VentoyImage ([IO.Path]::GetFullPath($row.selector,$Directory)) @{
+            sha=256; bytes=0; checksum=$row.approved_sha256
+        })) { throw "Bad local image for $($row.file)" }
     }
 }
 
 # Resolve the entire set before starting writes. Never prune unrelated or legacy media.
-function Invoke-VentoyPlan($Config, $Media, $Mode, $Directory, $Lock, $ReferenceRoot) {
+function Invoke-VentoyPlan($Config, $Media, $Mode, $Directory, $Lock, $ReferenceRoot, $Preflight = $false) {
     # Only a validated lock authorizes reference lookup, even when inherited from the environment.
     if (!$Lock) { $ReferenceRoot = $null }
     Repair-VentoyTransaction $Media $Mode
+    if ($Preflight -and !$Lock) { Assert-VentoyInputs $Config $Directory }
     $layout = Get-VentoyLayout $Media.Root $Config.images
     $plans = for ($i = 0; $i -lt $Config.images.Count; $i++) {
         $row = $Config.images[$i]
@@ -424,26 +505,90 @@ function Invoke-VentoyPlan($Config, $Media, $Mode, $Directory, $Lock, $Reference
     }
 }
 
+# Match mounted USB data volumes with a Ventoy EFI sibling. A scheduled
+# run follows the partition GUID even when Windows reassigns drive letters.
+function Find-VentoyPartition([string]$Letter, [guid]$Expected) {
+    $candidates = @(foreach ($part in Get-Partition) {
+        if (!$part.DriveLetter -or $part.PartitionNumber -ne 1 -or !$part.Guid) { continue }
+        if ($Letter -and $part.DriveLetter -ne $Letter) { continue }
+        if ($Expected -ne [guid]::Empty -and [guid]$part.Guid -ne $Expected) { continue }
+        $disk = Get-Disk -Number $part.DiskNumber
+        if ($disk.BusType -ne 'USB' -or $disk.PartitionStyle -ne 'GPT' -or $disk.IsBoot -or $disk.IsSystem) { continue }
+        if ((Get-Volume -DriveLetter $part.DriveLetter).FileSystem -ne 'exFAT') { continue }
+        $efi = Get-Partition -DiskNumber $part.DiskNumber -PartitionNumber 2 -ErrorAction SilentlyContinue
+        if (!$efi) { continue }
+        $volume = Get-Volume -Partition $efi -ErrorAction SilentlyContinue
+        if ($volume -and $volume.FileSystemLabel -eq 'VTOYEFI') { $part }
+    })
+    if (!$candidates.Count) { throw 'No matching mounted Ventoy USB found.' }
+    if ($candidates.Count -ne 1) { throw 'Several Ventoy sticks found. Supply -DriveLetter or -PartitionId.' }
+    $candidates[0]
+}
+
+# Keep the scheduled command under the signed-in account and pin its partition.
+function Install-VentoySchedule($Media, $Interpreter) {
+    $name = "ventoy-refresh-$($Media.Id)"
+    $marker = "Managed by ventoy-updater for $($Media.Id)"
+    $existing = Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -eq $name
+    if ($existing -and $existing.Description -cne $marker) { throw "Unrecognized task $name." }
+    $exe = (Get-Command $Interpreter -CommandType Application -ErrorAction Stop)[0].Source
+    $arguments = '-NoProfile -NonInteractive -File "{0}" -Update -PartitionId {1} -Python "{2}"' -f $PSCommandPath,$Media.Id,$exe
+    $job = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'pwsh.exe') -Argument $arguments
+    $when = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At '03:25'
+    $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $owner = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
+    $null = Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $job -Trigger $when -Principal $owner -Description $marker -Force:([bool]$existing)
+    "Scheduled $name on Sundays at 03:25 while signed in."
+}
+
 # Serialize runs per partition and keep all trusted inputs and scratch on the host.
 function Invoke-VentoyUpdater {
     $ErrorActionPreference = 'Stop'
     Set-StrictMode -Version Latest
+    if ($Help) {
+        return 'ventoy-updater.ps1 -Update [-DryRun] [-DriveLetter X]
+ventoy-updater.ps1 -Deploy [-DriveLetter X]
+
+  -u  -Update   Refresh managed images
+  -n  -DryRun   Preview changes
+  -g  -Generate Choose starter images and preview a new manifest
+  -d  -Deploy   Schedule weekly image updates
+  -Verbose  -Debug  -Version  -Help'
+    }
+    if ($Version) { return 'forbish/ventoy-updater v0.1.0-dev' }
+    if ($Generate) {
+        if ($legacyAction -or $Update -or $DryRun -or $Deploy -or $Locked -or $PartitionId -or $DriveLetter) {
+            throw 'Choose -Generate by itself.'
+        }
+        $exe = (Get-Command $Python -CommandType Application -ErrorAction Stop)[0].Source
+        & $exe -I (Join-Path $PSScriptRoot 'ventoy-manifest.py') (Join-Path $PSScriptRoot 'ventoy-manifest.yaml') --generate
+        if ($LASTEXITCODE -ne 0) { throw 'Manifest was not created.' }
+        return
+    }
+    $routine = $Update -or $DryRun -or $Deploy
+    if ($routine) {
+        if ($legacyAction -or ($Deploy -and ($Update -or $DryRun -or $Locked))) {
+            throw 'Choose -Update [-DryRun] or -Deploy.'
+        }
+        $Action = if ($DryRun) { 'Check' } else { 'Apply' }
+    }
     if ($Locked -and $Action -eq 'WriteLock') { throw 'WriteLock requires live sources.' }
     $config = Read-VentoyManifest $PSScriptRoot $Python
     $lock = if ($Locked) { Read-VentoyLock $config (Join-Path $PSScriptRoot 'ventoy-manifest.lock.json') }
     if ($Action -eq 'Validate') { return "Valid manifest ($($config.images.Count) images)." }
     if (!$IsWindows) { throw 'Use the POSIX command on Linux.' }
-    if ($Action -eq 'Doctor') {
-        foreach ($tool in 'Get-Partition','Get-Volume','Get-Disk','curl.exe') { $null = Get-Command $tool }
-        if (!$Locked) {
-            foreach ($row in $config.images) {
-                if ($row.transform -ne 'none' -or $row['download'] -eq 'esd') { throw "Use -Locked for $($row.file)." }
-                if ($row.provider -eq 'local' -and !(Test-VentoyImage ([IO.Path]::GetFullPath($row.selector,$PSScriptRoot)) @{
-                    sha=256; bytes=0; checksum=$row.approved_sha256
-                })) { throw "Bad local image for $($row.file)" }
-            }
+    if ($routine -or $Action -eq 'Doctor') {
+        foreach ($tool in 'Get-Partition','Get-Volume','Get-Disk') { $null = Get-Command $tool }
+        if (!$Locked -and ($Deploy -or $Action -eq 'Doctor')) { Assert-VentoyInputs $config $PSScriptRoot }
+        if (!$routine -and !$DriveLetter -and !$PartitionId) { return 'Host checks passed.' }
+        if ($routine) {
+            $expected = if ($PartitionId) { $PartitionId } else { [guid]::Empty }
+            $selected = Find-VentoyPartition $DriveLetter $expected
+            $DriveLetter = $selected.DriveLetter
+            $PartitionId = [guid]$selected.Guid
+            Write-Verbose "Selected drive $DriveLetter for $PartitionId"
+            Write-Debug "Operation $Action, manifest contains $($config.images.Count) images"
         }
-        if (!$DriveLetter -and !$PartitionId) { return 'Host checks passed.' }
     }
     if (!$DriveLetter -or !$PartitionId -or $PartitionId -eq [guid]::Empty) { throw 'Supply -DriveLetter and -PartitionId.' }
     $media = @{Root=($DriveLetter + ':\'); Letter=$DriveLetter; Id=$PartitionId}
@@ -458,9 +603,17 @@ function Invoke-VentoyUpdater {
             $media.Identity = Get-VentoyIdentity $media
             Assert-VentoyMedia $media
             if ($Action -eq 'Doctor') { Repair-VentoyTransaction $media $Action; return 'Host and media checks passed.' }
-            Invoke-VentoyPlan $config $media $Action $PSScriptRoot $lock $Reference
+            if ($Deploy) {
+                Repair-VentoyTransaction $media Check
+                return Install-VentoySchedule $media $Python
+            }
+            Invoke-VentoyPlan $config $media $Action $PSScriptRoot $lock $Reference $routine
         } finally { $mutex.ReleaseMutex() }
     } finally { $mutex.Dispose() }
 }
 
-if ($MyInvocation.InvocationName -ne '.') { Invoke-VentoyUpdater }
+if ($MyInvocation.InvocationName -ne '.') {
+    if (!$PSBoundParameters.Count) { $Help = $true }
+    $legacyAction = $PSBoundParameters.ContainsKey('Action')
+    Invoke-VentoyUpdater
+}

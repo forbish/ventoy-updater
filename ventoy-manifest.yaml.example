@@ -1,5 +1,5 @@
 # Copy to ventoy-manifest.yaml on a trusted host. This file enables two sources.
-# Run ./ventoy-updater --validate or .\ventoy-updater.ps1 Validate before use.
+# Preview with ./ventoy-updater -u -n or .\ventoy-updater.ps1 -Update -DryRun.
 # On empty media this mixed set uses iso-files/ and qcow2-files/.
 version: 2
 

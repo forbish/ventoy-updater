@@ -14,6 +14,8 @@ for tool in bash busybox dash zsh python3 curl jq qemu-img shellcheck zstd; do
     command -v "$tool" >/dev/null || { echo "Missing test dependency: $tool" >&2; exit 1; }
 done
 python3 -I -c 'import yaml'
+python3 -I tests/macos.py
+python3 -I tests/install.py
 dash -n ventoy-updater
 shellcheck -x -s sh ventoy-updater
 for script in tests/*.sh; do dash -n "$script"; done

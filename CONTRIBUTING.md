@@ -13,6 +13,8 @@ sh tests/run.sh
 
 Use an ordinary user with writable `/run/lock`, `/var/tmp` and `/dev/shm`. Scratch and simulated media must be on different filesystems. The hosted Ubuntu runner installs packages before testing. The regression suite itself is offline and uses small fixtures. It fakes device discovery, download transport and selected failure conditions. It performs real file operations, digest checks and a small QCOW2 conversion.
 
+For transfer changes, exercise progress, stalls, a full bad digest, USB readback failure, recovery and final logging. Include a portable non-root run. The fixtures use small local files and keep network requests out of CI.
+
 The runner checks shell syntax, runs ShellCheck and launches the same updater scenarios under every required interpreter. A failed interpreter fails the job. The optional posh run is added when installed. Reproduce one case with `TEST_SHELL=bash-posix sh tests/regression.sh`.
 
 | `TEST_SHELL` | Updater interpreter |
