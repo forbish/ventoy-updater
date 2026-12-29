@@ -1,4 +1,6 @@
-![A light blue USB drive riding a swirl of wind shaped like a refresh arrow](assets/ventoy-updater.svg)
+<p align="center">
+  <img src="assets/social-preview.jpg" width="320" alt="">
+</p>
 
 # Ventoy Updater
 
