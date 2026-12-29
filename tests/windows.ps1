@@ -35,6 +35,11 @@ try {
     $image = Join-Path $lab 'local'
     [IO.File]::WriteAllText($image,'good')
     $digest = (Get-FileHash $image).Hash.ToLowerInvariant()
+    $interpreter = if ($IsWindows) { 'python' } else { 'python3' }
+    $badSelector = 'version: 2
+sources: {bad: {provider: sums, base: "https://example.org", selector: "[", file: a.iso}}'
+    [IO.File]::WriteAllText((Join-Path $lab 'ventoy-manifest.yaml'),$badSelector)
+    Assert-Rejected { Read-VentoyManifest $lab $interpreter 2>$null } 'Manifest validation failed'
     $yaml = "version: 2
 sources:
   sample:
@@ -43,7 +48,6 @@ sources:
     file: Sample.iso
     approved-sha256: '$digest'"
     [IO.File]::WriteAllText((Join-Path $lab 'ventoy-manifest.yaml'),$yaml)
-    $interpreter = if ($IsWindows) { 'python' } else { 'python3' }
     $config = Read-VentoyManifest $lab $interpreter
     $target = Join-Path $media.Root 'Sample.iso'
     Invoke-VentoyPlan $config $media Check $lab $null ''

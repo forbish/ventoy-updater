@@ -100,6 +100,22 @@ def validate_fields(name, item, preset):
         raise ValueError(f"sources.{name}: missing {sorted(missing)}")
 
 
+def validate_pattern(name, pattern):
+    """Check a selector with the regex engine used by the host updater."""
+    if os.name == "nt":
+        try:
+            re.compile(pattern)
+        except re.error as err:
+            raise ValueError(f"invalid selector: {err}") from err
+        return
+
+    probe = subprocess.run(["awk", """BEGIN { matched = "" ~ ENVIRON["VENTOY_PATTERN"] }"""],
+                           env={**os.environ, "VENTOY_PATTERN": pattern},
+                           stderr=subprocess.PIPE)
+    if probe.returncode != 0:
+        raise ValueError(f"sources.{name}: invalid awk selector")
+
+
 def validate_row(name, row, preset):
     def require(condition, message):
         if not condition:
@@ -120,16 +136,7 @@ def validate_row(name, row, preset):
         require(matches(row["approved-sha256"], r"[0-9a-f]{64}"), "invalid approved-sha256")
     require(matches(row.get("selector"), r"[^\x00-\x1f\x7f]+"), "invalid selector or path")
     if row["provider"] in ("sums", "sidecar"):
-        if os.name == "nt":
-            try:
-                re.compile(row["selector"])
-            except re.error as err:
-                raise ValueError(f"invalid selector: {err}") from err
-        else:
-            probe = subprocess.run(["awk", """BEGIN { matched = "" ~ ENVIRON["VENTOY_PATTERN"] }"""],
-                                   env={**os.environ, "VENTOY_PATTERN": row["selector"]},
-                                   stderr=subprocess.PIPE)
-            require(probe.returncode == 0, "invalid awk selector")
+        validate_pattern(name, row["selector"])
     if row["provider"] in ("github", "server-eval"):
         require(matches(row["selector"], r"[A-Za-z0-9][A-Za-z0-9._+-]*"), "expected exact asset name")
     if row["provider"] != "local":
