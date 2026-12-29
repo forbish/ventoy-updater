@@ -1,10 +1,11 @@
 /ventoy-manifest.yaml
 /ventoy-manifest.lock.json
 
-# Keep local media private and track only the README logo.
+# Keep local media private and track only project artwork.
 !/assets/
 /assets/*
 !/assets/ventoy-updater.svg
+!/assets/social-preview.jpg
 
 # Scratch data and interrupted lock writes
 /work/
