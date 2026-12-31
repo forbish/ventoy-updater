@@ -2,6 +2,8 @@
 
 Use [GitHub Issues](https://github.com/forbish/ventoy-updater/issues) for public work. Check for existing reports first. Follow [SECURITY.md](../../SECURITY.md) for sensitive reports.
 
+**PRs as a request surface: no.**
+
 ## Local Markdown
 
 Without a verified tracker, use `.scratch/<feature>/` for tickets, experiments and one-off AI reports. From the Git root, find the local exclude file with `git rev-parse --path-format=absolute --git-path info/exclude`. Add `/.scratch/` there once, preserving existing exclusions. This also works in linked worktrees. Require `git ls-files -- ':(icase,literal).scratch'` to be empty and `git check-ignore -q .scratch/probe` to succeed before writing. Stop on tracked content or conflicting rules.
