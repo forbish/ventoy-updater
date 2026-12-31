@@ -28,7 +28,7 @@
       "depName": "forbish/sh-helpers",
       "datasource": "github-releases",
       "versioning": "semver",
-      "currentValue": "v1.0.1",
+      "currentValue": "v1.0.2",
       "trackUpdates": true,
       "fetch": {
         "type": "github-release-asset",
