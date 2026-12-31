@@ -38,8 +38,8 @@
       "files": [
         {
           "target": "sh-helpers",
-          "digest": "sha256:359bdd354b320c3a5e7fc2f020ece9e024c25119092846352bf8f17aaee6b8f6",
-          "digestSource": "https://github.com/forbish/sh-helpers/releases/download/v1.0.1/sh-helpers"
+          "digest": "sha256:ed3e62f448f65dc3823100f32c6c4ba1ee4cd1cc8e5b78ffe73c28be9e198c54",
+          "digestSource": "https://github.com/forbish/sh-helpers/releases/download/v1.0.2/sh-helpers"
         }
       ]
     }

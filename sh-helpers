@@ -3,7 +3,7 @@
 # --- Sourcing Guard -------------------------------------------------------
 
 # Prevent re-initialization if already sourced
-if [ "${_sh_helpers_idempotency_check:-}" = "1" ] && command -v _sh_helpers_is_sourced >/dev/null 2>&1; then
+if [ "${_sh_helpers_idempotency_check:-}" = "1" ] && command -v _sh_helpers_is_sourced > /dev/null 2>&1; then
     # shellcheck disable=SC2317 # return 0 is reachable when sourced, || true handles direct execution
     return 0 2> /dev/null || true
 fi
@@ -24,7 +24,7 @@ if ! _sh_helpers_is_sourced; then
     # Set -e only when executed directly (not sourced)
     set -e
     tool_name="forbish/sh-helpers"
-    tool_version="1.0.1"
+    tool_version="1.0.2"
 fi
 
 # Reserve _shh_ for scratch variables even in subshells. They inherit
@@ -103,7 +103,7 @@ is_int() {
     case "${1:-}" in '' | *[!0-9]*) return 1 ;; esac
     # Reject values outside this shell's numeric range before comparing bounds.
     _shh_digits=${1#"${1%%[!0]*}"}
-    [ "$(printf '%d' "${_shh_digits:-0}" 2>/dev/null)" = "${_shh_digits:-0}" ] || return 1
+    [ "$(printf '%d' "${_shh_digits:-0}" 2> /dev/null)" = "${_shh_digits:-0}" ] || return 1
     eq "$1" "$1" || return 1
     case $# in
         1) return 0 ;;
@@ -176,7 +176,7 @@ tolower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 toupper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
 string_match() (
     # Native zsh needs pattern expansion here only. The subshell restores options.
-    if [ -n "${ZSH_VERSION:-}" ] && command -v setopt >/dev/null 2>&1; then
+    if [ -n "${ZSH_VERSION:-}" ] && command -v setopt > /dev/null 2>&1; then
         setopt globsubst
     fi
     # shellcheck disable=SC2254 # intentional glob pattern matching
@@ -184,7 +184,7 @@ string_match() (
 )
 startswith() { case "$2" in "$1"*) return 0 ;; *) return 1 ;; esac; }
 endswith() { case "$2" in *"$1") return 0 ;; *) return 1 ;; esac; }
-contains() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac }
+contains() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac; }
 # Rule fields are single-line strings. Feed sed a terminated text line.
 _shh_transform() {
     _shh_transformed=$(printf '%s\n' "$1" | sed "$2") || return 1
@@ -232,17 +232,19 @@ default() (
     return 1
 )
 
-# Count elements in space-separated list
+# Count items separated by spaces, tabs or newlines
 list_count() (
     _shh_list=$1
+    # Match the default shell separators without expanding pathname patterns.
+    _shh_list_sep=$(printf '\t\n ')
     _shh_count=0
     while [ -n "$_shh_list" ]; do
         case "$_shh_list" in
-            ' '*) _shh_list=${_shh_list# } ;;
+            ["$_shh_list_sep"]*) _shh_list=${_shh_list#["$_shh_list_sep"]} ;;
             *)
                 _shh_count=$((_shh_count + 1))
                 case "$_shh_list" in
-                    *' '*) _shh_list=${_shh_list#* } ;;
+                    *["$_shh_list_sep"]*) _shh_list=${_shh_list#*["$_shh_list_sep"]} ;;
                     *) break ;;
                 esac
                 ;;
@@ -263,7 +265,8 @@ setvar() {
 validate_var_name() {
     case "$1" in
         '' | [0-9]* | *[!a-zA-Z0-9_]*)
-            fatal_arg "${2:-sh-helpers}: invalid variable name: ${1:-(null)}" ;;
+            fatal_arg "${2:-sh-helpers}: invalid variable name: ${1:-(null)}"
+            ;;
     esac
 }
 
@@ -373,7 +376,7 @@ List Operations:
     is_in                       Checks if item exists in space-separated list
     first_in                    Finds first item from list A that exists in list B
     default                     Returns first non-empty value from arguments
-    list_count                  Counts elements in space-separated list
+    list_count                  Counts items separated by spaces, tabs or newlines
 
 Variable Management:
     setvar                      Safely assigns value to variable by name
@@ -479,7 +482,9 @@ split_and_join() (
                 printf '%s%s' "${_shh_remainder%%"$2"*}" "$3"
                 _shh_remainder=${_shh_remainder#*"$2"}
                 ;;
-            *) printf '%s' "$_shh_remainder"; break ;;
+            *)
+                printf '%s' "$_shh_remainder"; break
+                ;;
         esac
     done
 )
@@ -531,7 +536,7 @@ retry() {
 get_ip() (
     # macOS / BSD / BusyBox: try hostname -i
     if command_exists hostname; then
-        _shh_ip_addr=$(hostname -i 2>/dev/null | awk '{
+        _shh_ip_addr=$(hostname -i 2> /dev/null | awk '{
             for (i=1; i<=NF; i++) if ($i !~ /^127[.]/ && $i != "::1") {print $i; exit}
         }')
         is_non_empty "$_shh_ip_addr" && printf '%s\n' "$_shh_ip_addr" && return 0
@@ -581,14 +586,20 @@ _parse_arg_options() {
 
     while getopts "$_shh_decl_optstring" _shh_decl_opt; do
         case "$_shh_decl_opt" in
-            v) validate_var_name "$OPTARG" "$_shh_decl_result_var"; _shh_decl_var="${OPTARG:-}" ;;
+            v)
+                validate_var_name "$OPTARG" "$_shh_decl_result_var"
+                _shh_decl_var="${OPTARG:-}"
+                ;;
             f)
                 case "$OPTARG" in
                     '' | *[',;|']*) fatal_arg "$_shh_decl_result_var: invalid flag" ;;
                 esac
                 append_csv _shh_decl_flags "$OPTARG"
                 ;;
-            e) validate_var_name "$OPTARG" "$_shh_decl_result_var"; append_csv _shh_decl_env "$OPTARG" ;;
+            e)
+                validate_var_name "$OPTARG" "$_shh_decl_result_var"
+                append_csv _shh_decl_env "$OPTARG"
+                ;;
             d) _shh_decl_def="$(encode "${OPTARG:-}")" ;;
             g) _shh_decl_min="${OPTARG:-}" ;;
             l) _shh_decl_max="${OPTARG:-}" ;;
