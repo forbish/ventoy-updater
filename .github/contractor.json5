@@ -4,7 +4,7 @@
     {
       "id": "shell-ci",
       "fetch": {
-        "repo": "forbish/repo-template",
+        "repo": "forbish/handbook",
         "type": "github-ref-files"
       },
       "files": [
@@ -12,15 +12,15 @@
           "source": "workflows/shell.yml",
           "target": ".github/workflows/ci-shell.yml",
           "digest": "sha256:6e32de9ac4c151f7b5eeec1ab385d4008beb9e1ee9141b99c45f647558a6d68a",
-          "digestSource": "https://raw.githubusercontent.com/forbish/repo-template/a99368e1fb95729faee0696035610fccffccd320/workflows/shell.yml"
+          "digestSource": "https://raw.githubusercontent.com/forbish/handbook/a99368e1fb95729faee0696035610fccffccd320/workflows/shell.yml"
         }
       ],
-      "currentValue": "library",
+      "currentValue": "main",
       "currentDigest": "a99368e1fb95729faee0696035610fccffccd320",
       "datasource": "git-refs",
       "versioning": "git",
       "depName": "forbish/repo-template-shell-ci",
-      "packageName": "https://github.com/forbish/repo-template",
+      "packageName": "https://github.com/forbish/handbook",
       "trackUpdates": false
     },
     {
